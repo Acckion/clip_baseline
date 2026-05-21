@@ -1,0 +1,1154 @@
+Addressing Exacerbated Attention Sink for
+Source-Free Cross-Domain Few-Shot Learning
+Shuai Yi, Yixiong Zou , Yuhua Li , Ruixuan Li
+Huazhong University of Science and Technology
+{yishuai, yixiongz, idcliyuhua, rxli}@hust.edu.cn
+Abstract
+Vision-language models (VLMs) like CLIP have shown im-
+pressive generalization capabilities, yet their potential for
+Cross-Domain Few-Shot Learning (CDFSL) remains un-
+derexplored, where the model needs to transfer source-
+domain information to target domains with scarce train-
+ing data. While the attention sink phenomenon has been
+observed in VLMs for certain tasks, its role in CDFSL
+scenarios has not been studied. In this paper, we un-
+cover a critical issue overlooked by prior works: stan-
+dard target-domain few-shot fine-tuning in CDFSL signif-
+icantly exacerbates the attention sink problem, leading to
+poor discriminability across classes. To understand this
+phenomenon, through extensive experiments, we interpret
+it as the model’s shortcut learning for domain adaptation:
+to overcome the huge domain gap between the source and
+target domains, the model shows a high tendency to push to-
+kens that are initially closer to target-domain classes (i.e.,
+simple tokens) to be even closer to these classes, exacerbat-
+ing the attention sink and wasting the capability of learning
+other discriminative but initially further tokens (i.e., hard
+tokens). To address this, we propose a novel approach to
+dynamically re-weight tokens according to their relevance
+with target-domain classes during the target-domain fine-
+tuning, which explicitly suppresses the model’s reliance on
+these simple tokens and enhances the learning of hard to-
+kens, reducing sink tokens and enhancing discriminabil-
+ity. Extensive experiments on four benchmark datasets
+validate the rationale of our method, demonstrating new
+state-of-the-art performance. Our codes are available at
+https://github.com/shuaiyi308/TIR.
+Image Benign
+Keratosis Dermatofibroma Melanoma Vascular
+Lesion Actinic
+_
+_
+_
+Keratosis
+(a)
+Pre-trained Model
+(b)
+Fine-tuned Model
+(c)
+Ours
+Visualizations of top10 most attended tokens in each class
+Figure 1. (a) We visualize highly attended visual tokens for dif-
+ferent target-domain classes of the pre-trained VLM (before fine-
+tuning), finding that although substantial overlap exists across
+classes (i.e., attention sink), minor differences still remain. (b)
+However, after standard target-domain few-shot fine-tuning, these
+highly attended tokens become completely identical across differ-
+ent classes, demonstrating significant exacerbation of the attention
+sink phenomenon and harming the discriminability. This reveals a
+critical question: why does the few-shot fine-tuning intensify the
+attention sink problem in VLMs? In this paper, we will delve into
+this phenomenon for an interpretation, and propose methods based
+on it for better target-domain fine-tuning. (c) With our method,
+the attention sink is significantly alleviated, where different visual
+tokens now properly attend to their corresponding semantic con-
+cepts, greatly improving the discriminability.
+1. Introduction
+Cross-Domain Few-Shot Learning (CDFSL) [35, 48] seeks
+to adapt models pre-trained on large-scale source-domain
+datasets (e.g., ImageNet) to specialized target domains (e.g.,
+medical or satellite imagery) where only very few labeled
+examples are accessible. As large pre-trained models be-
+come more widespread, source-free fine-tuning, where no
+source-domain data is available during target-domain fine-
+tuning, has emerged as a more practical task [31] in CDFSL.
+Although vision-language models (VLM) [43] such as
+CLIP have shown strong generalization across a variety
+of vision tasks, their potential for few-shot fine-tuning in
+cross-domain scenarios remains relatively underexplored.
+In VLMs, attention sink, as a widely observed phe-
+nomenon [10], is a double-edged sword to help the model
+aggregate information [28], but also leads to hallucina-
+tion [26, 37]. However, in this paper, we find a rarely
+studied phenomenon: the few-shot fine-tuning process
+in CDFSL significantly exacerbates the attention sink
+phenomenon, leading to only the negative side of it. For
+example, as shown in Fig. 1, we visualize visual tokens
+that are the most attended by different class texts, finding
+that before fine-tuning, although these high-attention tokens
+exhibit substantial overlap across classes (Fig. 1a), some
+minor difference in the attention still exists; however, af-
+ter cross-domain few-shot fine-tuning, they become totally
+identical (Fig. 1b). This phenomenon raises a critical ques-
+tion: why does cross-domain few-shot fine-tuning signifi-
+cantly intensify the attention sink problem?
+In this paper, we delve into this phenomenon for an in-
+terpretation and a solution. Through extensive experiments,
+we find that these exacerbated sink tokens contain exces-
+sive domain information, and are much closer to all target-
+domain classes even without fine-tuning. This indicates
+that due to the huge domain gap between the source and
+target domains, the model pays excessive attention to those
+simple tokens that are initially easier to align with target-
+domain classes for easier domain adaptation, therefore ab-
+sorbing excessive domain information. This tendency of
+fine-tuning acts as a shortcut that reduces the learning of
+discriminative tokens (i.e., attended by only a specific class,
+which is measured to be much further than those simple to-
+kens and is thus harder to learn). In a word, such a shortcut
+of domain adaptation significantly exacerbates the attention
+sink on these simple tokens.
+In contrast, in the source domain, since it is similar to
+VLMs’ pre-training data, we find that although the attention
+sink exists, the model can still majorly focus on tokens at-
+tended by a specific class. Therefore, we need to shrink the
+model’s tendency from learning those simple tokens (i.e.,
+sink tokens, inherently closer to target-domain classes) to
+those harder tokens (i.e., discriminative tokens, further than
+simple tokens to target-domain classes), just like the token
+distribution on the source domain.
+Based on the above interpretation, to achieve this goal,
+we design a simple yet effective method to dynamically re-
+weight the token according to its relevance with the fine-
+tuning classes, which smoothly assigns simple tokens with
+lower weights and those discriminative but harder ones with
+higher weights. Extensive experiments on four CDFSL
+benchmarks with large domain gaps demonstrate that we
+successfully shift the learning of simple (sink) tokens to the
+learning of harder (discriminative) tokens, thereby signif-
+icantly reducing sink tokens (Fig. 1c) and outperforming
+state-of-the-art approaches.
+In summary, our contributions can be listed as follows.
+• To the best of our knowledge, we are the first to find that
+the target-domain fine-tuning in CDFSL significantly am-
+plifies the attention sink.
+• We delve into this phenomenon for an interpretation, find-
+ing the model’s shortcut in learning those simple tokens
+that are initially closer to all target-domain classes for eas-
+ier domain adaptation, sacrificing the learning of harder
+(further) but more discriminative tokens, leading to the
+significantly amplified sink problem.
+• Based on this interpretation, we further propose a method
+to explicitly suppress the model’s shortcut in learning of
+simple tokens, shifting its learning from simple tokens to
+those harder but more discriminative ones, thereby ad-
+dressing the sink problem and improving performance.
+• Extensive experiments on four benchmark datasets vali-
+date our rationale and new state-of-the-art performance.
+2. Delve into Exacerbated Attention Sinks
+2.1. Preliminaries
+Source-Free Cross-Domain Few-Shot Learning: Given
+a target domain dataset DT , an episode E= {(S,Q),Y}
+is randomly sampled for meta-testing, formulated as an N-
+way K-shot problem[29, 48]. Specifically, for each episode
+Efrom DT , N classes with K labeled images are sampled
+to form the support set S, and the same N classes with M
+different images comprise the query set Q. The label set for
+these N classes is denoted as Y= {ci}N
+i=1. The support set
+Sis utilized for training the model, while the query set Sis
+used to evaluate accuracy.
+Fine-tuning in CLIP: For classification, a prompt tem-
+plate (e.g., “a photo of a {dog}”) is used to generate tex-
+tual descriptions for each class[40]. Let rk be the tokenized
+prompt for class k, the text encoder produces its embed-
+ding tk = Ft(rk ). Similarly, each image xi is processed by
+the visual encoder Fv to obtain the normalized visual em-
+bedding fi = Fv (xi). The cross-entropy loss for the task
+defined over the image-text similarity scores is:
+1
+Lcross =−
+N
+log exp(sim(fi,ti)/τ)
+j exp(sim(fi,tj )/τ), (1)
+i
+where sim(fi,tj ) = f ⊺
+i tj
+|fi ||tj | denotes cosine similarity be-
+tween image sample iand text prompt j, and τ is a temper-
+ature coefficient, which is typically set to 0.01 in CLIP.
+2.2. Target-domain fine-tuning exacerbates atten-
+tion sink
+Given our finding that cross-domain fine-tuning exacerbates
+the visual attention sink, we then investigate whether this
+phenomenon originates primarily from the cross-domain
+shift or the fine-tuning process itself. Following previous
+work[27], we employ the norm value to identify the sink to-
+kens and conduct a layer-wise analysis of semantic aware-
+ness on the 5-way 5-shot task.
+Specifically, we compute the similarity between each im-
+age token and all class name embeddings, then analyze to-
+kens with top-30% cosine similarities with each class. As
+shown in Fig. 2a, if the token shows the top-30% similarity
+Image Tokens-Text Similarity Matrix
+Top-K Image Tokens-Text Similarity Mask
+Sum Values
+0.07 0.18 0.19 0.20 0.07
+0 0 0 0 0
+0
+Image Tokens
+0.18 0.19 0.25 0.20 0.19
+0 0 0.20 0.20 0.20 0.29 0.21
+0 1 0.31 0.18 0.19 0.20 0.24
+1 0 0.21 0.27 0.21 0.21 0.24
+5-way Categories
+Top-K
+Each Class
+Image Tokens
+5-way Categories
+(a) Quantifying the sum score
+1 0 0
+0 1 0
+Sum
+Text Dim
+0 0 1
+Image Tokens
+1
+2
+2
+1 1 1 1 1
+5
+miniImageNet (Layer 3)
+miniImageNet (Layer 10)
+Norm
+4.5
+4.0
+3.5
+3.0
+20
+15
+Norm
+10
+5
+0
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Pre-trained Model
+Pre-trained Model
+(b) Norms of Pre-trained Model in source-domain dataset in layer 3 and 10
+ISIC (Layer 10)
+ISIC (Layer 3)
+ISIC
+ISIC (Layer 10)
+ISIC (Layer 10)
+ISIC
+ISIC
+50
+4.5
+20
+40
+50
+50
+20
+20
+40
+40
+Norm
+4.0
+30
+15
+20
+10
+3.5
+10
+5
+0
+3.0
+0
+30
+30
+15
+15
+Norm
+20
+20
+10
+10
+10
+10
+5
+5
+0
+0
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+0
+0
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Pre-trained Model Fine-tuned Model Ours
+Pre-trained Model Fine-tuned Model Ours
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Pre-trained Model Fine-tuned Model Ours
+Pre-trained Model Fine-tuned Model Ours
+Pre-trained Model Fine-tuned Model Ours
+Pre-trained Model Fine-tuned Model Ours
+(c) Norms of three models in target-domain ISIC dataset in layer 3 and 10
+ChestX (Layer 3)
+ISIC (Layer 10)
+ISIC
+ISIC (Layer 10)
+ChestX (Layer 10)
+4.5
+50
+20
+40
+40
+50
+20
+20
+30
+40
+ISIC
+ChestX
+Norm
+4.0
+30
+15
+20
+10
+3.5
+10
+5
+0
+3.0
+0
+Norm
+30
+15
+15
+20
+20
+10
+10
+10
+10
+5
+0
+5
+0
+0
+0
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Pre-trained Model Fine-tuned Model Ours
+Pre-trained Model Fine-tuned Model Ours
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Pre-trained Model Fine-tuned Model Ours
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5
+Pre-trained Model Fine-tuned Model Ours
+Pre-trained Model Fine-tuned Model Ours
+Pre-trained Model Fine-tuned Model Ours
+(d) Norms of three models in target-domain ChestX dataset in layer 3 and 10
+Figure 2. (a) Illustration of the sum score calculation: we com-
+pute the similarity between each image token and all class text
+embeddings, then categorize tokens by their cross-class activation
+patterns, where “Sum=5” indicates tokens active across all classes
+while “Sum=1” represents class-specific discriminative tokens. (b)
+At layer 3, both source and target domain models show similar
+attention distributions with weak semantic awareness. At layer
+10, the source domain model develops specialized attention to dis-
+criminative tokens (“Sum=1”), while the target domain fine-tuned
+model shifts toward non-discriminative tokens (“Sum=5”) with
+significantly higher norms, demonstrating that fine-tuning, instead
+of merely cross-domain transfer, serves as the primary driver of
+attention sink exacerbation.
+to a given class, then the corresponding box is set to 1. By
+summing up the number of classes that a token shows top-
+30% similarity to, we can identify the degree to which this
+token is attended by all classes. Therefore, “Sum=5” rep-
+resents tokens highly active across all five classes, meaning
+it loses the discriminability to classes, while ”Sum=1” in-
+dicates discriminative tokens unique to a single class (see
+Fig. 5 for methodological details).
+Cross-Domain Impact. As shown in Fig. 2b, we measure
+the norm of the “Sum=1,2,..,5” tokens, representing the im-
+portance that the model assigns to these tokens [10]. In the
+source domain, the token norm of different sum numbers is
+similar in shallow layers (e.g., layer 3, more layers are in
+the appendix), showing weak semantic awareness in shal-
+low layers. With the layer going deeper, the model progres-
+Norm
+Sum=0 Sum=1 Sum=2 Sum=3 Sum=4 Sum=5 Sum=6 Sum=7
+(a) Norm of models fine-tuned by 5-way and evaluate by 7-way
+25
+20
+15
+10
+5
+0
+0.8
+0.6
+0.4
+0.2
+0.0
+Fine-tuned Model
+Ours
+Pre-trained Model
+Pre-trained Model (Mask 5)
+Fine-tuned Model
+Fine-tuned Model (Mask 5)
+Ours
+CropDiseases EuroSAT ISIC ChestX Ave.
+(b) Domain Similarity measured by the CKA
+Figure 3. (a) In the 7-way evaluation of models fine-tuned on 5-
+way classes, the norm distribution demonstrates that the model pri-
+marily focuses on tokens showing high similarity to all classes in
+the domain, including classes outside the training classes. This
+indicates that fine-tuning drives the model to learn domain-level
+information, instead of merely the given training classes. (b) To
+verify this, we use the CKA similarity to measure the domain simi-
+larity, where a higher similarity indicates less domain information.
+Results validate that “Sum=5” tokens capture domain information:
+removing these tokens increases the domain similarity.
+sively develops specialized norms to discriminative tokens
+(“Sum=1”) in deeper layers (layer 10), indicating the dis-
+criminability appears in deep layers. However, although
+similar norm distribution is in the shallow layers of target
+domains (the pre-training line on ISIC [3] and ChestX [25],
+more datasets are in the appendix), the specialized norm on
+discriminative tokens (“Sum=1”) does not appear, demon-
+strating the fundamental challenge of cross-domain shift
+lies in the failed transfer of complex semantic features, leav-
+ing target-domain models with limited effective patterns to
+reuse for target-domain fine-tuning.
+Fine-Tuning Impact. The fine-tuning process reveals a dif-
+ferent but more critical pattern. While shallow layers re-
+main mostly similar to the pre-training line, we observe sig-
+nificantly increased norm of “Sum=5” tokens in deep layers.
+This behavior fundamentally differs from that of the source
+domain1, where the model focuses on the most discrimi-
+native image tokens(“Sum=1”). Moreover, since the token
+norm is significantly higher than most tokens, it is indeed
+the sink token. In other words, the standard target-domain
+fine-tuning causes the exacerbation of attention sinks.
+2.3. Sink tokens absorb domain information
+While fine-tuning indeed improves performance, this raises
+a fundamental question: why does the fine-tuning process
+tend to learn sink tokens? To answer this question, we need
+1Since the source-domain data is similar to the pre-training data of
+CLIP, we assume the pre-trained model on the source-domain dataset does
+not need to be further fine-tuned
+to know what information is contained in these sink tokens.
+Since these tokens are fine-tuned to be close to all fine-tuned
+target-domain classes, we first test whether these tokens are
+also fine-tuned to be close to target-domain classes that are
+not fine-tuned on. Therefore, we fine-tune the model in a 5-
+way 5-shot setting but evaluate it on a 7-way test setup. As
+shown in Fig. 3a, results reveal that the model increasingly
+attends to tokens showing high similarity across more cate-
+gories, including those outside the training set, rather than
+focusing solely the five training classes. This indicates that
+fine-tuning drives the model to adapt to the entire domain,
+rather than just the current 5-way task.
+Therefore, we further hypothesize that these sink tokens
+mainly contain domain information that is crucial for target-
+domain adaptation. To verify it, we follow [19, 47, 49] to
+use Centered Kernel Alignment (CKA) similarity to mea-
+sure the domain similarity between the source and target do-
+mains, where higher domain similarity means lower domain
+information. We test four models: the pretrained model
+with/without masking “Sum=5” tokens, and the fine-tuned
+model with/without masking these tokens (denote the mask-
+ing of “Sum=5” tokens as mask5 in Fig. 3b). As shown in
+Fig. 3b, we have three findings:
+(1) Removing “Sum=5” tokens of the pre-trained model
+increases the CKA value, indicating these tokens inherently
+carry domain information;
+(2) After fine-tuning, the CKA value drops significantly,
+confirming the model absorbs target-domain information;
+(3) Removing “Sum=5” tokens after fine-tuning greatly
+elevates CKA, demonstrating they capture substantial do-
+main information.
+Together, these results validate that “Sum=5” tokens
+serve as a role to absorb target-domain information, en-
+abling the model to adapt to target domains.
+2.4. Shortcut of domain adaptation exacerbates at-
+tention sink
+Based on the above experiments, we understand that the
+model tends to adapt to the target domain against huge do-
+main gaps during fine-tuning, but why are these tokens se-
+lected (instead of those discriminative “Sum=1” tokens)?
+Therefore, we quantitatively analyze the properties of
+these tokens. We measure the average similarity between
+different tokens and target-domain fine-tuning classes, in-
+cluding “Sum=0”, “Sum=1”, “Sum=5” tokens, and tokens
+other than “Sum=0”, “Sum=1”, “Sum=5” tokens, denoted
+as “Sum=0 OP”, “Sum=1 OP”, “Sum=5 OP” tokens, re-
+spectively. As in Fig. 4, we find that:
+(1) Those “Sum=5” tokens exhibit higher similarity
+compared to other tokens, even without fine-tuning;
+(2) The cross-modal similarity consistently increases,
+and that of “Sum=5” tokens increases the most.
+Since [32] pointed out the cross-modal misalignment
+0.15
+Similarity
+Pre-trained Model
+0.1
+Fine-tuned Model
+0.05
+All Tokens Sum=0 Sum=0-OP Sum=1 Sum=1-OP Sum=5 Sum=5-OP
+Average similarity between image tokens and target-domain classes
+in different types tokens
+Figure 4. Quantitative analysis reveals that “Sum=5” tokens ex-
+hibit higher visual-text similarity than others even without fine-
+tuning, showing these tokens are easier to be learned to align with
+target-domain classes for domain adaptation. Therefore, we con-
+clude that the exacerbated attention sink problem is essentially a
+shortcut of domain adaptation, sacrificing the learning of other
+discriminative tokens (“Sum=1”) whose visual-text similarity is
+smaller and are thus harder to align with target-domain classes.
+problem under cross-domain scenarios, one behavior of do-
+main adaptation is to re-align the visual and text features,
+represented as increasing the cross-modal similarity. There-
+fore, we draw the following conclusion:
+Under huge domain gaps between the source and tar-
+get domains, the pre-trained model can hardly fit the tar-
+get domain. The fine-tuning process drives the model to
+learn to adapt to the target domain (verified in Fig. 3), rep-
+resented as re-aligning the visual and text features (verified
+in Fig. 4). However, the model can reuse only a limited set
+of pre-trained patterns (verified in Fig. 2), and only scarce
+data is available for training. Therefore, it is difficult for
+the model to learn useful patterns during fine-tuning. As a
+shortcut, the model seeks to align those simple visual to-
+kens (“Sum=5” tokens) that are initially closer to class
+texts (without fine-tuning, validated in Fig. 4), which are
+easier to align with these texts for domain adaptation.
+As a result, excessive domain information is stored in these
+tokens, leading to significantly increased norms and exacer-
+bating the attention sink.
+However, such a shortcut learning process sacrifices the
+learning of discriminative tokens (“Sum=1”), as the ini-
+tial visual-text similarity of these tokens is smaller than
+“Sum=5” tokens. Therefore, we need to redirect the learn-
+ing of “Sum=5” tokens to other discriminative tokens,
+which we aim to achieve in the next section.
+3. Method
+Based on the above analysis and interpretation, we de-
+velop a simple yet effective Token Importance Recalibration
+(TIR) approach that dynamically re-weights visual tokens
+according to their semantic discriminability during target-
+domain fine-tuning. Our method is inserted between spe-
+cific transformer blocks in the CLIP visual encoder (specif-
+ically in deeper layers), where we empirically find the at-
+tention sink phenomenon becomes most pronounced.
+All Textual Class Embeddings T
+K-way Label (e.g. K=5):
+car, leaf, bird, camera, dog
+Text
+Blocks j
+Patch Features
+…
+Recalibrated Features
+CLS Features
+Visual
+Block i
+TIR
+Module
+Visual
+Block i+1
+…
+Lcross
+proj
+х Wp
+B×M×Dv
+Visual Features
+B×M×Dt
+Projected Features Binary Similarity Matrix Sum Values Recalibrated Features
+Image Tokens-Text Similarity Matrix
+Weight
+0.07 0.18 0.19 0.20 0.07
+0 0 0 0 0
+0
+1
+0.18 0.19 0.25 0.20 0.19
+0 0 1 0 0
+1
+2
+cos
+top-k
+Sum
+linear
+0.20 0.20 0.20 0.29 0.21
+0 1 0 1 0
+2
+1.5
+0.31 0.18 0.19 0.20 0.24
+Each
+Class
+1 0 0 0 1
+Text
+Dim
+re-weight
+2
+1.5
+0.21 0.27 0.21 0.21 0.24
+1 1 1 1 1
+5
+0
+cos
+Token Importance Recalibration
+K×Dt
+All Textual Class Embeddings T
+Figure 5. Overview of our Token Importance Recalibration (TIR) framework. The image and text inputs are processed through the CLIP
+encoders to obtain patch features and textual embeddings. Between specific transformer blocks (blocks 8-9 and 10-11), we compute the
+cosine similarity between projected visual tokens and all class text embeddings, then identify sink tokens and discriminative tokens through
+top-k selection. Based on the cross-class activation pattern, we compute sum score and apply our linear re-weighting scheme to suppress
+attention sink tokens (“sum = 5”) while enhancing discriminative tokens (“sum = 1”). The recalibrated features are then propagated
+through subsequent layers, enabling the model to focus on those hard tokens for improved cross-domain classification.
+As illustrated in Fig.5, given a batch of input images
+I ∈ RB×H×W ×C , they are first processed through the
+initial transformer blocks to obtain visual features V ∈
+RB×M ×Dv , where Bdenotes batch size, M the number of
+image tokens, and Dv the visual feature dimension. These
+features are extracted from specific intermediate blocks
+(typically after the 8th and 10th blocks). We first project
+these visual features to align with the text embedding space:
+V′
+= LayerNorm(V)Wp (2)
+where Wp ∈RDv ×Dt is the visual-text projection matrix
+in CLIP and Dt represents the text feature dimension.
+We then compute the cosine similarity between each pro-
+jected visual token and all textual class embeddings T ∈
+RK×Dt , where Kis the number of classes (typically K = 5
+in 5-way setting):
+v′
+b,i·tj
+sb,i,j=
+∥v′
+b,i∥∥tj ∥, b∈[1,B],i∈[1,M],j ∈[1,K]
+The Sum score, that can identify the degree to which this
+token is attended by all classes, is computed by aggregating
+its binary indicators across all classes:
+Sumb,i=
+K
+Sbinary
+b,i,j (5)
+j=1
+Based on the empirical observation that tokens with
+Sumb,i = 5 exhibit attention sink behavior while tokens
+with Sumb,i = 1 represent class-discriminative patterns, we
+apply a conditional linear re-weighting scheme:
+wb,i==
+1−β×(Sumb,i−α) if Sum >0
+1 otherwise (6)
+where α = 3 serves as the neutrality threshold and
+β = 0.5 controls the suppression/enhancement intensity.
+This formulation suppresses non-discriminative sink tokens
+(Sumb,i = 5 →wb,i = 0) while enhancing discriminative
+ones (Sumb,i = 1 →wb,i = 2).
+(3)
+To identify tokens with high similarity to specific classes,
+we construct a binary similarity matrix by selecting the top-
+kmost similar tokens for each class:
+Sbinary
+b,i,j=
+1 if sb,i,j ∈top-k(sb,:,j )
+0 otherwise (4)
+The recalibrated visual features are computed as:
+Vweighted = w ⊙V (7)
+where ⊙ denotes element-wise multiplication and the
+weight tensor w ∈RB×M is broadcast appropriately. The
+recalibrated features are then passed through the remaining
+Table 1. Comparison with state-of-the-art works by the 5-way 1-shot and 5-way 5-shot classification.
+Method Mark Backbone Shot Source Target ISIC EuroSAT CropDiseases ChestX Ave.
+StyleAdv-FT [9] CVPR-23 ViT/DINO 1 ✓ ✓ 33.99 74.93 84.11 22.92 53.99
+FLoR [48] CVPR-24 ViT/DINO 1 ✓ ✓ 35.49 73.09 83.55 23.26 53.85
+DAMIM [19] AAAI-25 ViT/DINO 1 ✓ ✓ 36.35 73.61 83.90 23.38 54.31
+CD-CLS [47] NeurIPS-24 ViT/DINO 1 ✓ ✓ 35.56 74.97 84.53 23.39 54.62
+AttnTemp [46] NeurIPS-24 ViT/DINO 1 ✓ ✓ 38.05 75.09 84.78 23.63 55.39
+ReCIT [35] ICML-25 ViT/DINO 1 ✓ ✓ 38.48 75.23 85.92 23.84 55.87
+REAP [34] ICML-25 ViT/DINO 1 ✓ ✓ 38.67 75.97 85.33 24.17 56.04
+FN+VDB [33] CVPR-22 RN18 1 - ✓ 32.96 69.67 79.68 22.64 51.24
+IM-DCL [31] TIP-24 RN10 1 - ✓ 38.13 77.14 84.37 23.98 55.91
+StepSTP [30] TPAMI-25 ViT/CLIP 1 - ✓ 32.97 70.01 84.84 22.84 52.68
+CLIP-LoRA-Vision [36] CVPRW-24 ViT/CLIP 1 - ✓ 35.23 81.41 85.32 21.73 55.92
+CLIP-LoRA-Vision + TIR Ours ViT/CLIP 1 - ✓ 39.38 82.53 86.91 23.98 58.20
+StyleAdv-FT [9] CVPR-23 ViT/DINO 5 ✓ ✓ 51.23 90.12 95.99 26.97 66.08
+FLoR [48] CVPR-24 ViT/DINO 5 ✓ ✓ 53.06 90.75 96.47 27.02 66.83
+DAMIM [19] AAAI-25 ViT/DINO 5 ✓ ✓ 54.86 91.18 96.34 27.82 67.55
+CD-CLS [47] NeurIPS-24 ViT/DINO 5 ✓ ✓ 54.69 91.53 96.27 27.66 67.54
+AttnTemp [46] NeurIPS-24 ViT/DINO 5 ✓ ✓ 54.91 90.82 96.66 28.03 67.61
+ReCIT [35] ICML-25 ViT/DINO 5 ✓ ✓ 54.91 91.58 96.85 28.88 68.06
+REAP [34] ICML-25 ViT/DINO 5 ✓ ✓ 55.28 91.79 96.71 28.34 68.03
+FN+VDB [33] CVPR-22 RN18 5 - ✓ 47.48 87.31 94.63 25.55 64.74
+IM-DCL [31] TIP-24 RN10 5 - ✓ 52.74 89.47 95.73 28.93 66.72
+StepSTP [30] TPAMI-25 ViT/CLIP 5 - ✓ 52.12 89.40 96.01 26.36 65.97
+CLIP-LoRA-Vision [36] CVPRW-24 ViT/CLIP 5 - ✓ 51.10 92.52 96.21 24.13 65.99
+CLIP-LoRA-Vision + TIR Ours ViT/CLIP 5 - ✓ 56.73 93.49 97.42 26.12 68.44
+transformer blocks. The final class embedding Vclass is ob-
+tained from the last layer (typically the [CLS] token) and
+compared with textual embeddings to compute the cross-
+entropy loss as illustrated in Eq. 1
+This approach enables the model to focus on semanti-
+cally discriminative patterns while mitigating the attention
+sink effect. This approach effectively shifts the model’s
+learning focus from sink tokens to class-discriminative to-
+kens, improving target-domain fine-tuning.
+As further analyzed in the appendix, this insight yields
+a simplified strategy that is effective in practical K-way
+N-shot settings: setting the weight of Sum=K tokens to
+0 while assigning Sum=1 tokens any weight greater than
+1 achieves nearly equivalent performance with minimal
+intervention. This simplified strategy maintains the per-
+formance benefits of our complete method while offering
+greater practicality and easier implementation for various
+few-shot learning configurations.
+4. Experiments
+4.1. Experimental Settings
+Datasets. Based on established benchmarks in Cross-
+Domain Few-Shot Learning [7, 9, 22], we evaluate our
+method on four challenging target domains: CropDis-
+eases [20], EuroSAT [11], ISIC2018 [3], and ChestX [25].
+These datasets span diverse domains (agriculture, remote
+sensing, and medical imaging), presenting significant do-
+main shifts from general-source datasets.
+Table 2. Ablation study on the 5-way 5-shot task.
+Inhibit Enhance CropDisease EuroSAT ISIC2018 ChestX Ave.
+- - 96.21 92.52 51.10 24.13 65.99
+✓ - 97.21 93.26 55.00 25.15 67.66
+- ✓ 97.24 92.99 53.72 24.98 67.23
+✓ ✓ 97.42 93.49 56.73 26.12 68.44
+Implementation Details. We adopt the CLIP (ViT-B/16)
+model as our backbone and perform direct fine-tuning on
+the target domains without using any source data. We set
+k = 0.3 and temper ratio = 0.5, and we apply our method
+in layer 8 and layer 10. Models are trained for 100 epochs,
+Following standard practice [36], we employ data augmen-
+tation on support samples during each training episode.
+Evaluation is conducted under the 1-shot and 5-shot set-
+tings. We report the mean classification accuracy over 800
+repeated trials for 1-shot and 400 trials for 5-shot learning
+to ensure statistical reliability.
+4.2. Comparison with State-of-the-Art Works
+We conduct comprehensive comparisons with a wide range
+of representative CDFSL methods [9, 19, 30, 31, 33–35, 46–
+48] under various experimental settings, including different
+backbones, the use of source domain data, and whether fine-
+tuning is applied on the target domain. As shown in Tab. 1,
+our method consistently achieves top average performance
+across both 1-shot and 5-shot settings, outperforming all
+current state-of-the-art works. These results validate that
+our method not only enhances discriminative learning but
+0.4
+0.3
+0.2
+0.1
+0.0
+Ours
+Ours (No Mask)
+Ours (Mask 5)
+Ours (Enhance 1)
+CropDiseases EuroSAT ISIC ChestX Ave.
+Domain Similarity measured by the CKA
+Figure 6. Comparison of CKA similarities across four testing sce-
+narios, showing method shifts the learning of sink tokens to dis-
+criminative tokens. Detailed analysis reveals that after applying
+our method, “Sum=5” (sink) tokens no longer primarily carry do-
+main information, while “Sum=1” (discriminative) tokens begin
+to absorb more domain-specific characteristics.
+also generalizes robustly across diverse target domains and
+fine-tuning scenarios.
+4.3. Ablation Study
+We conduct ablation experiments to validate the contri-
+bution of each module in our method, which consists of
+two core components: one that suppresses sink tokens and
+another that enhances discriminative token learning. Us-
+ing CLIP-LoRA-Vision as the baseline, we progressively
+integrate each module and evaluate under the 5-way 5-
+shot setting across four CDFSL benchmarks. As summa-
+rized in Tab. 2, both modules individually improve per-
+formance, with the suppression mechanism effectively re-
+ducing interference from trivial patterns and the enhance-
+ment module promoting semantically discriminative learn-
+ing. When combined, the full model achieves the highest
+accuracy across all datasets, demonstrating that jointly in-
+hibiting sink tokens and reinforcing discriminative features
+leads to more robust cross-modal classification performance
+in cross-domain few-shot scenarios.
+4.4. Shifting the learning from sink tokens to dis-
+criminative tokens
+4.4.1. Quantitative Study
+We conduct Centered Kernel Alignment (CKA) analysis to
+validate that our method shifts the learning from sink tokens
+to discriminative tokens in a quantitative way. As shown in
+Fig. 6, we compare four experimental settings: after fine-
+tuning by our methods, in the evaluation phase: (1) applying
+our method for testing; (2) using standard testing; (3) mask-
+ing “Sum=5” sink tokens during testing; and (4) enhancing
+“Sum=1” discriminative tokens during testing.
+The results reveal a significant redistribution of do-
+main information roles: when masking “Sum=5” sink to-
+kens after fine-tuning with our method, the decreased CKA
+similarity indicates increased domain-specific information,
+demonstrating that these original sink tokens no longer
+serve as primary carriers of domain information. Con-
+versely, when enhancing “Sum=1” discriminative tokens,
+Figure 7. Standard fine-tuned models consistently show identical
+attended tokens, while our models can attend to different discrim-
+inative tokens in the image for different classes.
+the reduced CKA similarity reveals that these tokens begin
+to absorb more domain information, confirming our method
+shifts the learning from sink tokens to discriminative tokens.
+4.4.2. Qualitative Study
+We provide visualization results comparing attention pat-
+terns across different settings in Fig. 7. We can see that the
+standard fine-tuned model consistently shows identical at-
+tended tokens, indicating a severe attention sink problem.
+In contrast, our model learns to focus on class-specific dis-
+criminative regions while accurately identifying image ar-
+eas most relevant to the correct categories, resulting in more
+precise and semantically meaningful attention alignment
+that contributes to improved classification performance.
+4.4.3. Sensitivity Study of Hyper-parameters
+We conduct a comprehensive analysis of the hyperparam-
+eters in our method as presented in Fig. 8. The results
+70.00%
+68.00%
+66.00%
+64.00%
+69.00%
+66.00%
+63.00%
+60.00%
+0 2 4 6 8 10 12
+(a) Block ID vs. 5-shot average accuracy
+0 0.2 0.4 0.6 0.8 1
+(b) top-k vs. 5-shot average accuracy
+Figure 8. (a) The results show that inserting our method after
+deeper blocks (particularly after the 8th block) yields optimal per-
+formance, validating our analysis that semantic discrimination and
+attention sink predominantly occur in deeper network stages where
+complex patterns emerge. (b) Performance variation with different
+top-k ratios, showing optimal results at 0.3 and performance degra-
+dation beyond 0.5, confirming that focusing on the top 30% most
+class-sensitive tokens provides the best balance between capturing
+discriminative patterns and avoiding non-discriminative noise.
+demonstrate that our approach achieves optimal perfor-
+mance with properly configured parameters while providing
+valuable insights into the model’s behavior.
+(1) Insertion Position of Our Method. As shown in
+Fig. 8a, we evaluate the performance impact when insert-
+ing our method at different transformer blocks. The re-
+sults reveal that applying our method in deep blocks (af-
+ter 7th block onward) consistently improves performance,
+with the optimal position being after the 8th block. This
+finding aligns with our previous analysis that shallow lay-
+ers primarily capture low-level features with weak semantic
+awareness, while deeper layers develop more complex se-
+mantic patterns. The attention sink phenomenon becomes
+most pronounced in these deeper layers where complex pat-
+terns emerge, making our intervention most effective at this
+stage. Applying our method too early (before 4th block)
+shows limited benefits, confirming that semantic discrimi-
+nation primarily occurs in deeper network stages.
+(2) Selection of Top-k Ratio. Fig. 8b illustrates the
+sensitivity of performance to the top-k ratio for identifying
+sink and discriminative tokens. The results show that per-
+formance improves as the ratio increases from 0.1 to 0.3,
+plateaus between 0.3-0.4, and begins to degrade beyond 0.5.
+The optimal ratio of 0.3 indicates that focusing on the top
+30% most class-sensitive tokens provides the best balance
+between capturing hard patterns and avoiding interference
+from sink tokens. The performance degradation at higher
+ratios (e.g., 0.5) suggests that including excessive tokens
+introduces noise from other patterns, exacerbating the at-
+tention sink problem. This validates our design choice to
+selectively target the most critical tokens rather than em-
+ploying a broad-brush approach.
+5. Related Work
+5.1. Cross-Domain Few-Shot Learning (CDFSL)
+Cross-Domain Few-Shot Learning (CDFSL) aims to de-
+velop models capable of rapid generalization to novel tar-
+get domains with only a limited number of examples[38,
+39]. Existing methodologies are broadly categorized
+into two streams: meta-learning-based approaches[8, 13],
+which train models through episodic tasks to quickly adapt
+to new feature distributions, and transfer learning-based
+methods[34, 35, 44], which focus on enhancing the model’s
+inherent generalization ability during the source training
+phase. A more challenging and practical setting, Source-
+Free CDFSL (SF-CDFSL)[41, 42], has recently emerged,
+where the source domain data is entirely inaccessible during
+adaptation, placing full emphasis on the fine-tuning strategy
+for the target domain. While prior works like AttnTemp[46]
+have explored mitigating attention bias, they primarily do
+so during direct transfer or source-domain training. In con-
+trast, the influence of discriminative learning and the spe-
+cific challenge of visual attention sinks within CLIP-based
+models have not been explored.
+5.2. Attention Sink
+Attention sink, wherein tokens with minimal semantic con-
+tent (e.g., punctuation, BOS, or background patches) con-
+sistently attract disproportionately high attention scores,
+has been recognized as a fundamental characteristic of
+transformer-based architectures across both language and
+vision domains[28]. In language models, this behavior
+is often attributed to the softmax constraint in attention
+mechanisms, leading to stable but semantically sparse at-
+tention distributions[10]. Recent studies have extended
+this concept to the visual domain, identifying ”visual at-
+tention sinks” in Large Multimodal Models where certain
+image patches (e.g., uniform backgrounds) absorb signifi-
+cant attention without contributing meaningfully to down-
+stream tasks[15]. While several methods[1, 4, 10, 14] have
+been proposed to mitigate or exploit attention sinks in uni-
+modal language or vision transformer, such as attention re-
+calibration or token removal strategies, the role and im-
+pact in multimodal fine-tuning scenarios, particularly un-
+der cross-domain few-shot settings, remain largely unexam-
+ined. Our work bridges this gap by systematically investi-
+gating how visual attention sinks manifest and are amplified
+during few-shot adaptation of vision-language models, and
+proposes a targeted approach to suppress their interference
+while enhancing discriminative cross-modal alignment.
+6. Conclusion
+We find a phenomenon that few-shot fine-tuning in CDFSL
+unexpectedly exacerbates the visual attention sink. We
+delve into it for an interpretation, finding that the shortcut of
+domain adaptation is the cause. Based on it, we propose a
+method to explicitly suppress the model’s reliance on short-
+cut learning. Experiments validate our rationale and effec-
+tiveness, showing new state-of-the-art performance.
+Acknowledgments
+This work is supported by the National Natural Science
+Foundation of China under grants 62206102; the National
+Key Research and Development Program of China un-
+der grant 2024YFC3307900; the National Natural Science
+Foundation of China under grants 62436003, 62376103 and
+62302184; Major Science and Technology Project of Hubei
+Province under grant 2025BAB011 and 2024BAA008;
+Hubei Science and Technology Talent Service Project un-
+der grant 2024DJC078; and Ant Group through CCF-Ant
+Research Fund. The computation is completed in the HPC
+Platform of Huazhong University of Science and Technol-
+ogy.
+References
+[1] Kazi Hasan Ibn Arif, Sajib Acharjee Dip, Khizar Hussain,
+Lang Zhang, and Chris Thomas. Paint: Paying attention
+to informed tokens to mitigate hallucination in large vision-
+language model. arXiv preprint arXiv:2501.12206, 2025. 8,
+4
+[2] Daniel Bolya, Po-Yao Huang, Peize Sun, Jang Hyun Cho,
+Andrea Madotto, Chen Wei, Tengyu Ma, Jiale Zhi, Jathushan
+Rajasegaran, Hanoona Rasheed, et al. Perception encoder:
+The best visual embeddings are not at the output of the net-
+work. arXiv preprint arXiv:2504.13181, 2025. 2
+[3] Noel Codella, Veronica Rotemberg, Philipp Tschandl,
+M. Emre Celebi, Stephen Dusza, David Gutman, Brian
+Helba, Aadi Kalloo, Konstantinos Liopyris, Michael
+Marchetti, Harald Kittler, and Allan Halpern. Skin le-
+sion analysis toward melanoma detection 2018: A challenge
+hosted by the international skin imaging collaboration (isic),
+2019. 3, 6, 1
+[4] Timoth´ ee Darcet, Maxime Oquab, Julien Mairal, and Piotr
+Bojanowski. Vision transformers need registers. In The
+Twelfth International Conference on Learning Representa-
+tions, 2024. 8, 4
+[5] MohammadReza Davari, Stefan Horoi, Amine Natik, Guil-
+laume Lajoie, Guy Wolf, and Eugene Belilovsky. Reliability
+of cka as a similarity measure in deep learning, 2022. 2
+[6] Jia Deng, Wei Dong, Richard Socher, Li-Jia Li, Kai Li,
+and Li Fei-Fei. Imagenet: A large-scale hierarchical image
+database. In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition, pages 248–255.
+Ieee, 2009. 1
+[7] Yuqian Fu, Yanwei Fu, and Yu-Gang Jiang. Meta-fdmixup:
+Cross-domain few-shot learning guided by labeled target
+data. In Proceedings of the 29th ACM international con-
+ference on multimedia, pages 5326–5334, 2021. 6
+[8] Yuqian Fu, Yu Xie, Yanwei Fu, Jingjing Chen, and Yu-Gang
+Jiang. Wave-san: Wavelet based style augmentation network
+for cross-domain few-shot learning, 2022. 8
+[9] Yuqian Fu, Yu Xie, Yanwei Fu, and Yu-Gang Jiang.
+Styleadv: Meta style adversarial training for cross-domain
+few-shot learning, 2023. 6
+[10] Xiangming Gu, Tianyu Pang, Chao Du, Qian Liu, Fengzhuo
+Zhang, Cunxiao Du, Ye Wang, and Min Lin. When attention
+sink emerges in language models: An empirical view. arXiv
+preprint arXiv:2410.10781, 2024. 1, 3, 8
+[11] Patrick Helber, Benjamin Bischke, Andreas Dengel, and
+Damian Borth. Eurosat: A novel dataset and deep learning
+benchmark for land use and land cover classification, 2019.
+6, 1
+[12] Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-
+Zhu, Yuanzhi Li, Shean Wang, Lu Wang, Weizhu Chen, et al.
+Lora: Low-rank adaptation of large language models. ICLR,
+1(2):3, 2022. 4
+[13] Yanxu Hu and Andy J. Ma. Adversarial feature augmentation
+for cross-domain few-shot classification, 2022. 8
+[14] Mingi Jung, Saehyung Lee, Eunji Kim, and Sungroh Yoon.
+Visual attention never fades: Selective progressive attention
+recalibration for detailed image captioning in multimodal
+large language models. arXiv preprint arXiv:2502.01419,
+2025. 8, 4
+[15] Seil Kang, Jinyeong Kim, Junhyeok Kim, and Seong Jae
+Hwang. See what you are told: Visual attention sink in large
+multimodal models. arXiv preprint arXiv:2503.03321, 2025.
+8
+[16] Muhammad Uzair Khattak, Hanoona Rasheed, Muham-
+mad Maaz, Salman Khan, and Fahad Shahbaz Khan.
+Maple: Multi-modal prompt learning. In Proceedings of
+the IEEE/CVF conference on computer vision and pattern
+recognition, pages 19113–19122, 2023. 4
+[17] Dongwan Kim and Bohyung Han. On the stability-plasticity
+dilemma of class-incremental learning. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 20196–20204, 2023. 2
+[18] Simon Kornblith, Mohammad Norouzi, Honglak Lee, and
+Geoffrey Hinton. Similarity of neural network represen-
+tations revisited. In International Conference on Machine
+Learning, pages 3519–3529. PMLR, 2019. 1
+[19] Ran Ma, Yixiong Zou, Yuhua Li, and Ruixuan Li. Recon-
+struction target matters in masked image modeling for cross-
+domain few-shot learning. arXiv preprint arXiv:2412.19101,
+2024. 4, 6
+[20] Sharada P. Mohanty, David P. Hughes, and Marcel Salath´
+e.
+Using deep learning for image-based plant disease detection.
+Frontiers in Plant Science, 7(September), 2016. Publisher
+Copyright: © 2016 Mohanty, Hughes and Salath´
+e. 6, 1
+[21] Jaehoon Oh, Sungnyun Kim, Namgyu Ho, Jin-Hwa Kim,
+Hwanjun Song, and Se-Young Yun. Understanding cross-
+domain few-shot learning based on domain similarity and
+few-shot difficulty, 2022. 1
+[22] Jiamei Sun, Sebastian Lapuschkin, Wojciech Samek, Yun-
+qing Zhao, Ngai-Man Cheung, and Alexander Binder.
+Explanation-guided training for cross-domain few-shot clas-
+sification. In 2020 25th international conference on pattern
+recognition (ICPR), pages 7609–7616. IEEE, 2021. 6
+[23] Michael Tschannen, Alexey Gritsenko, Xiao Wang, Muham-
+mad Ferjad Naeem, Ibrahim Alabdulmohsin, Nikhil
+Parthasarathy, Talfan Evans, Lucas Beyer, Ye Xia, Basil
+Mustafa, et al. Siglip 2: Multilingual vision-language en-
+coders with improved semantic understanding, localization,
+and dense features. arXiv preprint arXiv:2502.14786, 2025.
+2
+[24] Oriol Vinyals, Charles Blundell, Timothy Lillicrap, Koray
+Kavukcuoglu, and Daan Wierstra. Matching networks for
+one shot learning. In Proceedings of the International Con-
+ference on Neural Information Processing Systems, pages
+3637–3645, 2016. 1
+[25] Xiaosong Wang, Yifan Peng, Le Lu, Zhiyong Lu, Mo-
+hammadhadi Bagheri, and Ronald M. Summers. Chestx-
+ray8: Hospital-scale chest x-ray database and benchmarks
+on weakly-supervised classification and localization of com-
+mon thorax diseases. In 2017 IEEE Conference on Computer
+Vision and Pattern Recognition (CVPR). IEEE, 2017. 3, 6, 1
+[26] Yining Wang, Mi Zhang, Junjie Sun, Chenyue Wang, Min
+Yang, Hui Xue, Jialing Tao, Ranjie Duan, and Jiexi Liu. Mi-
+rage in the eyes: Hallucination attack on multi-modal large
+language models with only attention sink. arXiv preprint
+arXiv:2501.15269, 1, 2025. 1
+[27] Wayne Wu. On attention and norms: An opinionated review
+of recent work. Analysis, 84(1):173–201, 2024. 2
+[28] Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han,
+and Mike Lewis. Efficient streaming language models with
+attention sinks. arXiv preprint arXiv:2309.17453, 2023. 1, 8
+[29] Huali Xu, Shuaifeng Zhi, Shuzhou Sun, Vishal M Patel, and
+Li Liu. Deep learning for cross-domain few-shot visual
+recognition: A survey. arXiv preprint arXiv:2303.08557,
+2023. 2
+[30] Huali Xu, Li Liu, Tianpeng Liu, Shuaifeng Zhi, Shuzhou
+Sun, and Ming-Ming Cheng. Step-wise distribution align-
+ment guided style prompt tuning for source-free cross-
+domain few-shot learning. arXiv preprint arXiv:2411.10070,
+2024. 6
+[31] Huali Xu, Li Liu, Shuaifeng Zhi, Shaojing Fu, Zhuo Su,
+Ming-Ming Cheng, and Yongxiang Liu. Enhancing infor-
+mation maximization with distance-aware contrastive learn-
+ing for source-free cross-domain few-shot learning. IEEE
+Transactions on Image Processing, 33:2058–2073, 2024. 1,
+6
+[32] Minghao Xu, Hang Wang, Bingbing Ni, Qi Tian, and Wen-
+jun Zhang. Cross-domain detection via graph-induced proto-
+type alignment. In Proceedings of the IEEE/CVF conference
+on computer vision and pattern recognition, pages 12355–
+12364, 2020. 4
+[33] Moslem Yazdanpanah and Parham Moradi. Visual domain
+bridge: A source-free domain adaptation for cross-domain
+few-shot learning. In Proceedings of the IEEE/CVF con-
+ference on computer vision and pattern recognition, pages
+2868–2877, 2022. 6
+[34] Shuai Yi, Yixiong Zou, Yuhua Li, and Ruixuan Li. Random
+registers for cross-domain few-shot learning. arXiv preprint
+arXiv:2506.02843, 2025. 6, 8
+[35] Shuai Yi, Yixiong Zou, Yuhua Li, and Ruixuan Li. Revis-
+iting continuity of image tokens for cross-domain few-shot
+learning. arXiv preprint arXiv:2506.03110, 2025. 1, 6, 8
+[36] Maxime Zanella and Ismail Ben Ayed. Low-rank few-shot
+adaptation of vision-language models. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 1593–1603, 2024. 6
+[37] Xiaofeng Zhang, Yihao Quan, Chaochen Gu, Chen Shen,
+Xiaosong Yuan, Shaotian Yan, Hao Cheng, Kaijie Wu, and
+Jieping Ye. Seeing clearly by layer two: Enhancing atten-
+tion heads to alleviate hallucination in lvlms. arXiv preprint
+arXiv:2411.09968, 2024. 1
+[38] Zhenyu Zhang, Guangyao Chen, Yixiong Zou, Zhimeng
+Huang, Yuhua Li, and Ruixuan Li. Micm: Rethinking un-
+supervised pretraining for enhanced few-shot learning. In
+Proceedings of the 32nd ACM International Conference on
+Multimedia, pages 7686–7695, 2024. 8
+[39] Zhenyu Zhang, Guangyao Chen, Yixiong Zou, Yuhua Li,
+and Ruixuan Li. Learning unknowns from unknowns: Di-
+versified negative prototypes generator for few-shot open-set
+recognition. In Proceedings of the 32nd ACM International
+Conference on Multimedia, pages 6053–6062, 2024. 8
+[40] Zhenyu Zhang, Guangyao Chen, Yixiong Zou, Zhimeng
+Huang, and Yuhua Li. Decoupling template bias in clip:
+Harnessing empty prompts for enhanced few-shot learning.
+arXiv preprint arXiv:2512.08606, 2025. 2
+[41] Zhenyu Zhang, Guangyao Chen, Yixiong Zou, Yuhua Li, and
+Ruixuan Li. Reclaiming lost text layers for source-free cross-
+domain few-shot learning. arXiv preprint arXiv:2603.05235,
+2026. 8
+[42] Zhenyu Zhang, Yixiong Zou, Yuhua Li, Ruixuan Li,
+and Guangyao Chen. Mind the discriminability trap in
+source-free cross-domain few-shot learning. arXiv preprint
+arXiv:2603.13341, 2026. 8
+[43] Zihao Zhao, Yuxiao Liu, Han Wu, Mei Wang, Yonghao Li,
+Sheng Wang, Lin Teng, Disheng Liu, Zhiming Cui, Qian
+Wang, et al. Clip in medical imaging: A comprehensive sur-
+vey. arXiv preprint arXiv:2312.07353, 2023. 1
+[44] Fei Zhou, Peng Wang, Lei Zhang, Wei Wei, and Yanning
+Zhang. Revisiting prototypical network for cross domain
+few-shot learning. In Proceedings of the IEEE/CVF Confer-
+ence on Computer Vision and Pattern Recognition (CVPR),
+pages 20061–20070, 2023. 8
+[45] Kaiyang Zhou, Jingkang Yang, Chen Change Loy, and Ziwei
+Liu. Conditional prompt learning for vision-language mod-
+els. In Proceedings of the IEEE/CVF conference on com-
+puter vision and pattern recognition, pages 16816–16825,
+2022. 4
+[46] Yixiong Zou, Ran Ma, Yuhua Li, and Ruixuan Li. Atten-
+tion temperature matters in vit-based cross-domain few-shot
+learning. In The Thirty-eighth Annual Conference on Neural
+Information Processing Systems, . 6, 8
+[47] Yixiong Zou, Shuai Yi, Yuhua Li, and Ruixuan Li. A closer
+look at the cls token for cross-domain few-shot learning. In
+The Thirty-eighth Annual Conference on Neural Information
+Processing Systems, . 4, 6
+[48] Yixiong Zou, Yicong Liu, Yiman Hu, Yuhua Li, and Ruixuan
+Li. Flatten long-range loss landscapes for cross-domain few-
+shot learning, 2024. 1, 2, 6
+[49] Yixiong Zou, Shanghang Zhang, Haichen Zhou, Yuhua Li,
+and Ruixuan Li. Compositional few-shot class-incremental
+learning. arXiv preprint arXiv:2405.17022, 2024. 4

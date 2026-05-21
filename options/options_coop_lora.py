@@ -60,6 +60,9 @@ def parse_args(script):
     parser.add_argument('-visual_attn_drop_rate', default=0.0, type=float)#0.2
     parser.add_argument('-text_attn_drop_rate', default=0.0, type=float)#0.1
 
+    parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank'],
+                        help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression)')
+
     return parser.parse_args()
 
 

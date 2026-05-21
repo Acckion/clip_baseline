@@ -55,6 +55,8 @@ def parse_args(script):
     parser.add_argument('-save_lora', default=False, type=bool)
     parser.add_argument('-filename', default="clip-lora", type=str)
     parser.add_argument('-lora_type', type=str, default='linear')
+    parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank'],
+                        help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression)')
     # parser.add_argument('-ctx_init', default="a photo of a ", type=str)
     
     # ##### coop #######
