@@ -87,9 +87,10 @@ class TIRModule(nn.Module):
                 weights = torch.ones_like(sum_scores)
 
         elif self.score_mode == 'margin':
-            pos_sim = similarity[:, :, 0]
-            neg_sim_max, _ = similarity[:, :, 1:].max(dim=2)
-            margin_scores = pos_sim - neg_sim_max
+            all_sim_sorted, _ = similarity.sort(dim=2, descending=True)
+            max_sim = all_sim_sorted[:, :, 0]
+            second_max_sim = all_sim_sorted[:, :, 1]
+            margin_scores = max_sim - second_max_sim
 
             weights = torch.ones(B, M, dtype=margin_scores.dtype, device=visual_tokens.device)
             mask = margin_scores > 0
@@ -106,23 +107,24 @@ class TIRModule(nn.Module):
                 weights = torch.ones_like(margin_scores)
 
         elif self.score_mode == 'margin_rank':
-            pos_sim = similarity[:, :, 0]
-            neg_sim_max, _ = similarity[:, :, 1:].max(dim=2)
-            margin_scores = pos_sim - neg_sim_max
+            all_sim_sorted, _ = similarity.sort(dim=2, descending=True)
+            max_sim = all_sim_sorted[:, :, 0]
+            second_max_sim = all_sim_sorted[:, :, 1]
+            margin_scores = max_sim - second_max_sim
 
             weights = torch.ones(B, M, dtype=torch.float32, device=visual_tokens.device)
             mask_positive = margin_scores > 0
             mask_negative = margin_scores <= 0
 
             if self.inhibit and self.enhance:
-                weights[mask_negative] = 0.0
                 rank_scores = torch.argsort(torch.argsort(margin_scores, dim=1), dim=1).float()
                 rank_scores = rank_scores / M
+                weights[mask_negative] = 1 - self.beta * 0.5
                 weights[mask_positive] = 1 + self.beta * rank_scores[mask_positive]
             elif self.inhibit and not self.enhance:
-                weights[mask_negative] = 0.0
                 rank_scores = torch.argsort(torch.argsort(margin_scores, dim=1), dim=1).float()
                 rank_scores = rank_scores / M
+                weights[mask_negative] = 1 - self.beta * 0.5
                 weights[mask_positive] = 1 - self.beta * (1 - rank_scores[mask_positive])
             elif not self.inhibit and self.enhance:
                 rank_scores = torch.argsort(torch.argsort(margin_scores, dim=1), dim=1).float()
@@ -333,6 +335,8 @@ def finetune(args, dataset):
 
     total_num = 0
     iter_num = 100 if args.n_shot == 1 else 400
+    if args.test_iter_num is not None:
+        iter_num = args.test_iter_num
     acc_all = []
 
     image_size = 224
@@ -419,12 +423,12 @@ def finetune(args, dataset):
 
         tir_clip = TIRCLIP(
             model,
-            tir_layers=[8, 10],
+            tir_layers=args.tir_layers if hasattr(args, 'tir_layers') else [8, 10],
             visual_dim=768,
             text_dim=512,
-            alpha=3.0,
-            beta=0.5,
-            topk_ratio=0.3,
+            alpha=args.tir_alpha if hasattr(args, 'tir_alpha') else 3.0,
+            beta=args.tir_beta if hasattr(args, 'tir_beta') else 0.5,
+            topk_ratio=args.tir_topk_ratio if hasattr(args, 'tir_topk_ratio') else 0.3,
             inhibit=True,
             enhance=True,
             score_mode=args.score_mode
@@ -475,7 +479,7 @@ def finetune(args, dataset):
             save_lora(args, list_lora_layers)
 
         tir_clip.eval()
-        output = evaluate(args, tir_clip, batch_classnames, x_b_i.cuda(), use_tir=False)
+        output = evaluate(args, tir_clip, batch_classnames, x_b_i.cuda(), use_tir=getattr(args, 'test_use_tir', False))
         y_query = np.repeat(range(n_way), n_query)
         topk_scores, topk_labels = output.data.topk(1, 1, True, True)
         topk_ind = topk_labels.cpu().numpy()
