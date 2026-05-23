@@ -182,6 +182,7 @@ class TIRModule(nn.Module):
                 neg_sim = all_sim_sorted[:, :, 1]
             margin_scores = (max_sim - neg_sim) / self.temperature
 
+            margin_scores = margin_scores.float()
             weights = torch.ones(B, M, dtype=torch.float32, device=visual_tokens.device)
 
             high_thresh = torch.quantile(margin_scores, 1 - self.high_ratio, dim=1, keepdim=True)
