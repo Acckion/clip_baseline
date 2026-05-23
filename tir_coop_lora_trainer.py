@@ -120,7 +120,7 @@ class TIRModule(nn.Module):
             else:
                 weights = torch.ones_like(margin_scores)
 
-elif self.score_mode == 'margin_rank_v2':
+        elif self.score_mode == 'margin_rank_v2':
             sorted_indices = similarity.argsort(dim=2, descending=True)
             targets = torch.zeros(B, M, dtype=torch.long, device=visual_tokens.device)
             pos_ranks = (sorted_indices == targets).cumsum(dim=2).sum(dim=2)
@@ -138,6 +138,33 @@ elif self.score_mode == 'margin_rank_v2':
                 weights = torch.where(mask,
                                       1 + self.beta * (self.alpha - margin_scores),
                                       torch.ones_like(margin_scores))
+            else:
+                weights = torch.ones_like(margin_scores)
+
+        elif self.score_mode == 'margin_rank':
+            all_sim_sorted, _ = similarity.sort(dim=2, descending=True)
+            max_sim = all_sim_sorted[:, :, 0]
+            second_max_sim = all_sim_sorted[:, :, 1]
+            margin_scores = max_sim - second_max_sim
+
+            weights = torch.ones(B, M, dtype=torch.float32, device=visual_tokens.device)
+            mask_positive = margin_scores > 0
+            mask_negative = margin_scores <= 0
+
+            if self.inhibit and self.enhance:
+                rank_scores = torch.argsort(torch.argsort(margin_scores, dim=1), dim=1).float()
+                rank_scores = rank_scores / M
+                weights[mask_negative] = 1 - self.beta * 0.5
+                weights[mask_positive] = 1 + self.beta * rank_scores[mask_positive]
+            elif self.inhibit and not self.enhance:
+                rank_scores = torch.argsort(torch.argsort(margin_scores, dim=1), dim=1).float()
+                rank_scores = rank_scores / M
+                weights[mask_negative] = 1 - self.beta * 0.5
+                weights[mask_positive] = 1 - self.beta * (1 - rank_scores[mask_positive])
+            elif not self.inhibit and self.enhance:
+                rank_scores = torch.argsort(torch.argsort(margin_scores, dim=1), dim=1).float()
+                rank_scores = rank_scores / M
+                weights = 1 + self.beta * rank_scores
             else:
                 weights = torch.ones_like(margin_scores)
         else:
