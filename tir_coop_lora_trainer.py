@@ -467,12 +467,12 @@ class CustomCLIP(nn.Module):  # CLIP
         self.tokenized_prompts = self.prompt_learner.tokenized_prompts
         self.image_encoder = TIRVisionTransformer(
             clip_model.visual,
-            tir_layers=[8, 10],
+            tir_layers=args.tir_layers if hasattr(args, 'tir_layers') else [8, 10],
             visual_dim=768,
             text_dim=512,
-            alpha=3.0,
-            beta=0.5,
-            topk_ratio=0.3,
+            alpha=args.tir_alpha if hasattr(args, 'tir_alpha') else 3.0,
+            beta=args.tir_beta if hasattr(args, 'tir_beta') else 0.5,
+            topk_ratio=args.tir_topk_ratio if hasattr(args, 'tir_topk_ratio') else 0.3,
             inhibit=True,
             enhance=True,
             score_mode=args.score_mode
@@ -594,6 +594,8 @@ def finetune(args, dataset):
 
     total_num = 0
     iter_num = 800 if args.n_shot == 1 else 400
+    if args.test_iter_num is not None:
+        iter_num = args.test_iter_num
     acc_all = []
 
     image_size = 224

@@ -395,7 +395,7 @@ def finetune(args, dataset):
                     "Residential Buildings",
                     "River",
                     "Sea or Lake",]
-    elif dataset == "ISIC":
+    elif dataset == "ISIC" or dataset == "ISIC2018":
         label_names=["Melanoma",
                      "Melanocytic Nevus",
                      "Basal Cell Carcinoma",

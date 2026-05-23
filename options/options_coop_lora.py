@@ -62,6 +62,15 @@ def parse_args(script):
 
     parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank'],
                         help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression)')
+    parser.add_argument('-test_iter_num', default=None, type=int, help='Number of test iterations (default: 100 for 1-shot, 400 for 5-shot)')
+    parser.add_argument('-tir_alpha', default=3.0, type=float,
+                        help='TIR alpha parameter (importance threshold)')
+    parser.add_argument('-tir_beta', default=0.5, type=float,
+                        help='TIR beta parameter (weight penalty strength)')
+    parser.add_argument('-tir_topk_ratio', default=0.3, type=float,
+                        help='TIR top-k ratio for sum mode')
+    parser.add_argument('-tir_layers', metavar='N', type=int, nargs='+', default=[8, 10],
+                        help='Layer indices to apply TIR (default: 8 10)')
 
     return parser.parse_args()
 
