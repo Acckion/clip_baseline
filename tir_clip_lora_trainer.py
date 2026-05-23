@@ -141,6 +141,27 @@ class TIRModule(nn.Module):
                 weights = 1 + self.beta * rank_scores
             else:
                 weights = torch.ones_like(margin_scores)
+
+        elif self.score_mode == 'margin_rank_v2':
+            sorted_indices = similarity.argsort(dim=2, descending=True)
+            targets = torch.zeros(B, M, dtype=torch.long, device=visual_tokens.device)
+            pos_ranks = (sorted_indices == targets).cumsum(dim=2).sum(dim=2)
+            rank_margin = (pos_ranks.float() - 1) / K
+            margin_scores = rank_margin
+
+            weights = torch.ones(B, M, dtype=torch.float32, device=visual_tokens.device)
+            mask = margin_scores > 0
+
+            if self.inhibit and self.enhance:
+                weights[mask] = 1 - self.beta * (margin_scores[mask] - self.alpha)
+            elif self.inhibit and not self.enhance:
+                weights[mask] = 1 - self.beta * margin_scores[mask]
+            elif not self.inhibit and self.enhance:
+                weights = torch.where(mask,
+                                      1 + self.beta * (self.alpha - margin_scores),
+                                      torch.ones_like(margin_scores))
+            else:
+                weights = torch.ones_like(margin_scores)
         else:
             weights = torch.ones(B, M, dtype=torch.float32, device=visual_tokens.device)
 

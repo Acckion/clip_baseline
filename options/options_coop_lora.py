@@ -60,8 +60,8 @@ def parse_args(script):
     parser.add_argument('-visual_attn_drop_rate', default=0.0, type=float)#0.2
     parser.add_argument('-text_attn_drop_rate', default=0.0, type=float)#0.1
 
-    parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank'],
-                        help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression)')
+    parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank', 'margin_rank_v2'],
+                        help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression), margin_rank_v2 (rank-based margin)')
     parser.add_argument('-test_iter_num', default=None, type=int, help='Number of test iterations (default: 100 for 1-shot, 400 for 5-shot)')
     parser.add_argument('-tir_alpha', default=3.0, type=float,
                         help='TIR alpha parameter (importance threshold)')
