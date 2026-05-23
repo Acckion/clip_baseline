@@ -36,7 +36,7 @@ class TIRModule(nn.Module):
         - 'margin_rank': relative ranking + negative margin suppression
     """
     def __init__(self, visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
-                 inhibit=True, enhance=True, score_mode='sum'):
+                 inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1):
         super().__init__()
         self.alpha = alpha
         self.beta = beta
@@ -44,6 +44,8 @@ class TIRModule(nn.Module):
         self.inhibit = inhibit
         self.enhance = enhance
         self.score_mode = score_mode
+        self.temperature = temperature
+        self.topk_neg_k = topk_neg_k
         self.proj = nn.Linear(visual_dim, text_dim)
         self.ln = nn.LayerNorm(visual_dim)
 
@@ -89,8 +91,15 @@ class TIRModule(nn.Module):
         elif self.score_mode == 'margin':
             all_sim_sorted, _ = similarity.sort(dim=2, descending=True)
             max_sim = all_sim_sorted[:, :, 0]
-            second_max_sim = all_sim_sorted[:, :, 1]
-            margin_scores = max_sim - second_max_sim
+
+            if self.topk_neg_k > 1:
+                topk_neg_sim = all_sim_sorted[:, :, 1:self.topk_neg_k+1]
+                neg_sim = topk_neg_sim.mean(dim=2)
+            else:
+                neg_sim = all_sim_sorted[:, :, 1]
+
+            raw_margin = max_sim - neg_sim
+            margin_scores = raw_margin / self.temperature
 
             weights = torch.ones(B, M, dtype=margin_scores.dtype, device=visual_tokens.device)
             mask = margin_scores > 0
@@ -146,7 +155,7 @@ class TIRVisionTransformer(nn.Module):
     Vision Transformer with TIR inserted at specified layers
     """
     def __init__(self, base_visual, tir_layers=[8, 10], visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
-                 inhibit=True, enhance=True, score_mode='sum'):
+                 inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1):
         super().__init__()
         self.base_visual = base_visual
         self.tir_layers = tir_layers
@@ -160,7 +169,9 @@ class TIRVisionTransformer(nn.Module):
                 topk_ratio=topk_ratio,
                 inhibit=inhibit,
                 enhance=enhance,
-                score_mode=score_mode
+                score_mode=score_mode,
+                temperature=temperature,
+                topk_neg_k=topk_neg_k
             )
         self.visual_dim = visual_dim
         self.text_dim = text_dim
@@ -212,7 +223,7 @@ class TIRCLIP(nn.Module):
     CLIP with TIR integrated into visual encoder
     """
     def __init__(self, base_clip, tir_layers=[8, 10], visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
-                 inhibit=True, enhance=True, score_mode='sum'):
+                 inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1):
         super().__init__()
         self.visual = TIRVisionTransformer(
             base_clip.visual,
@@ -224,7 +235,9 @@ class TIRCLIP(nn.Module):
             topk_ratio=topk_ratio,
             inhibit=inhibit,
             enhance=enhance,
-            score_mode=score_mode
+            score_mode=score_mode,
+            temperature=temperature,
+            topk_neg_k=topk_neg_k
         )
         self.transformer = base_clip.transformer
         self.positional_embedding = base_clip.positional_embedding
@@ -431,7 +444,9 @@ def finetune(args, dataset):
             topk_ratio=args.tir_topk_ratio if hasattr(args, 'tir_topk_ratio') else 0.3,
             inhibit=True,
             enhance=True,
-            score_mode=args.score_mode
+            score_mode=args.score_mode,
+            temperature=args.tir_temperature if hasattr(args, 'tir_temperature') else 1.0,
+            topk_neg_k=args.tir_topk_neg_k if hasattr(args, 'tir_topk_neg_k') else 1
         )
 
         total_epoch = args.total_epoch

@@ -68,6 +68,10 @@ def parse_args(script):
                         help='TIR top-k ratio for sum mode')
     parser.add_argument('-tir_layers', metavar='N', type=int, nargs='+', default=[8, 10],
                         help='Layer indices to apply TIR (default: 8 10)')
+    parser.add_argument('-tir_temperature', default=1.0, type=float,
+                        help='Temperature for margin scaling (default: 1.0, <1 amplifies margin)')
+    parser.add_argument('-tir_topk_neg_k', default=1, type=int,
+                        help='Number of top-k negative samples to average (default: 1, use >1 for topk_neg_avg)')
     # parser.add_argument('-ctx_init', default="a photo of a ", type=str)
     
     # ##### coop #######
