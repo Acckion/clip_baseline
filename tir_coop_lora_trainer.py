@@ -41,7 +41,8 @@ class TIRModule(nn.Module):
         - 'margin_rank': relative ranking + negative margin suppression
     """
     def __init__(self, visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
-                 inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1):
+                 inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1,
+                 high_ratio=0.33, low_ratio=0.33, tier_scale=1.0):
         super().__init__()
         self.alpha = alpha
         self.beta = beta
@@ -51,6 +52,9 @@ class TIRModule(nn.Module):
         self.score_mode = score_mode
         self.temperature = temperature
         self.topk_neg_k = topk_neg_k
+        self.high_ratio = high_ratio
+        self.low_ratio = low_ratio
+        self.tier_scale = tier_scale
         self.proj = nn.Linear(visual_dim, text_dim)
         self.ln = nn.LayerNorm(visual_dim)
 
@@ -167,6 +171,30 @@ class TIRModule(nn.Module):
                 weights = 1 + self.beta * rank_scores
             else:
                 weights = torch.ones_like(margin_scores)
+
+        elif self.score_mode == 'margin_tier':
+            all_sim_sorted, _ = similarity.sort(dim=2, descending=True)
+            max_sim = all_sim_sorted[:, :, 0]
+            if self.topk_neg_k > 1:
+                topk_neg_sim = all_sim_sorted[:, :, 1:self.topk_neg_k+1]
+                neg_sim = topk_neg_sim.mean(dim=2)
+            else:
+                neg_sim = all_sim_sorted[:, :, 1]
+            margin_scores = (max_sim - neg_sim) / self.temperature
+
+            weights = torch.ones(B, M, dtype=torch.float32, device=visual_tokens.device)
+
+            high_thresh = torch.quantile(margin_scores, 1 - self.high_ratio, dim=1, keepdim=True)
+            low_thresh = torch.quantile(margin_scores, self.low_ratio, dim=1, keepdim=True)
+
+            high_mask = margin_scores >= high_thresh
+            low_mask = margin_scores <= low_thresh
+            mid_mask = ~(high_mask | low_mask)
+
+            weights[high_mask] = 1 + self.beta * self.tier_scale
+            weights[mid_mask] = 1.0
+            weights[low_mask] = 1 - self.beta * self.tier_scale
+
         else:
             weights = torch.ones(B, M, dtype=torch.float32, device=visual_tokens.device)
 
@@ -181,7 +209,8 @@ class TIRVisionTransformer(nn.Module):
     Vision Transformer with TIR inserted at specified layers
     """
     def __init__(self, base_visual, tir_layers=[8, 10], visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
-                 inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1):
+                 inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1,
+                 high_ratio=0.33, low_ratio=0.33, tier_scale=1.0):
         super().__init__()
         self.base_visual = base_visual
         self.tir_layers = tir_layers
@@ -197,7 +226,10 @@ class TIRVisionTransformer(nn.Module):
                 enhance=enhance,
                 score_mode=score_mode,
                 temperature=temperature,
-                topk_neg_k=topk_neg_k
+                topk_neg_k=topk_neg_k,
+                high_ratio=high_ratio,
+                low_ratio=low_ratio,
+                tier_scale=tier_scale
             )
         self.visual_dim = visual_dim
         self.text_dim = text_dim
@@ -509,7 +541,10 @@ class CustomCLIP(nn.Module):  # CLIP
             enhance=True,
             score_mode=args.score_mode,
             temperature=args.tir_temperature if hasattr(args, 'tir_temperature') else 1.0,
-            topk_neg_k=args.tir_topk_neg_k if hasattr(args, 'tir_topk_neg_k') else 1
+            topk_neg_k=args.tir_topk_neg_k if hasattr(args, 'tir_topk_neg_k') else 1,
+            high_ratio=args.tir_high_ratio if hasattr(args, 'tir_high_ratio') else 0.33,
+            low_ratio=args.tir_low_ratio if hasattr(args, 'tir_low_ratio') else 0.33,
+            tier_scale=args.tir_tier_scale if hasattr(args, 'tir_tier_scale') else 1.0
         )
         self.text_encoder = TextEncoder(clip_model, params)
         self.logit_scale = clip_model.logit_scale

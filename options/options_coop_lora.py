@@ -60,8 +60,15 @@ def parse_args(script):
     parser.add_argument('-visual_attn_drop_rate', default=0.0, type=float)#0.2
     parser.add_argument('-text_attn_drop_rate', default=0.0, type=float)#0.1
 
-    parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank', 'margin_rank_v2'],
-                        help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression), margin_rank_v2 (rank-based margin)')
+    parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank', 'margin_rank_v2', 'margin_tier'],
+                        help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression), margin_rank_v2 (rank-based margin), margin_tier (percentile-based tiered scoring)')
+    parser.add_argument('-tir_high_ratio', default=0.33, type=float,
+                        help='High-tier token ratio for margin_tier mode (default: 0.33)')
+    parser.add_argument('-tir_low_ratio', default=0.33, type=float,
+                        help='Low-tier token ratio for margin_tier mode (default: 0.33)')
+    parser.add_argument('-tir_tier_scale', default=1.0, type=float,
+                        help='Weight scaling factor for tiered tokens (default: 1.0)')
+
     parser.add_argument('-test_iter_num', default=None, type=int, help='Number of test iterations (default: 100 for 1-shot, 400 for 5-shot)')
     parser.add_argument('-tir_alpha', default=3.0, type=float,
                         help='TIR alpha parameter (importance threshold)')
