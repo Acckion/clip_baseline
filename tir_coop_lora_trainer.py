@@ -122,9 +122,9 @@ class TIRModule(nn.Module):
 
         elif self.score_mode == 'margin_rank_v2':
             sorted_indices = similarity.argsort(dim=2, descending=True)
-            targets = torch.zeros(B, M, dtype=torch.long, device=visual_tokens.device)
-            pos_ranks = (sorted_indices == targets).cumsum(dim=2).sum(dim=2)
-            rank_margin = (pos_ranks.float() - 1) / K
+            pos_class = torch.zeros(B, M, dtype=torch.long, device=visual_tokens.device)
+            pos_ranks = (sorted_indices == pos_class.unsqueeze(2)).cumsum(dim=2).sum(dim=2) - 1
+            rank_margin = pos_ranks.float() / (K - 1)
             margin_scores = rank_margin
 
             weights = torch.ones(B, M, dtype=torch.float32, device=visual_tokens.device)
