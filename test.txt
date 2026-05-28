@@ -84,6 +84,18 @@ tir_coop_lora           | 97.39% +-0.57| 97.36% +-0.58| 97.19% +-0.62
 # CropDiseases: tir_coop_lora margin 97.39% (vs coop_lora ~97%, +0.39%)
 
 # ============================================
+# Margin Tier Experiments (ISIC 50iter, layers=[6,8])
+# ============================================
+tir_coop_lora margin         ISIC 50iter  Acc = 52.99% +- 2.44% (baseline, temperature=0.5)
+tir_coop_lora margin_tier   ISIC 50iter  Acc = 51.65% +- 2.47% (tier_scale=0.5, ratio=0.2)
+tir_coop_lora margin_tier   ISIC 50iter  Acc = 51.09% +- 2.45% (tier_scale=1.5, ratio=0.4)
+tir_coop_lora margin_tier   ISIC 50iter  Acc = 51.81% +- 2.49% (tier_scale=0.3, ratio=0.25)
+tir_coop_lora margin_tier   ISIC 50iter  Acc = 51.63% +- 2.47% (tier_scale=0.5, ratio=0.15)
+
+# Conclusion: margin_tier (percentile-based) does NOT improve over margin baseline
+# Simple high/mid/low segmentation with linear weights underperforms continuous margin
+
+# ============================================
 # Temperature & margin_rank_v2 experiments (ISIC 50iter, layers=[6,8])
 # ============================================
 tir_coop_lora margin       ISIC 50iter  Acc = 52.77% +- 2.48% (baseline)
