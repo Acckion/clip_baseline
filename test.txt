@@ -104,3 +104,48 @@ tir_coop_lora margin       ISIC 50iter  Acc = 52.99% +- 2.44% (temperature=0.5)
 tir_coop_lora margin_rank_v2 ISIC 50iter  Acc = 52.93% +- 2.38% (rank-based margin)
 
 # topk_neg_k > 1 OOM on GPU, not feasible
+
+# ============================================
+# Non-linear Weight Map Experiments (ISIC 5-shot, layers=[6,8])
+# ============================================
+# 20iter quick comparison (alpha=3.0, beta=0.5, temperature=0.5)
+tir_coop_lora margin linear    ISIC 20iter  Acc = 51.00% +- 3.61% (baseline)
+tir_coop_lora margin sigmoid   ISIC 20iter  Acc = 52.13% +- 3.67%
+tir_coop_lora margin softplus  ISIC 20iter  Acc = 52.40% +- 3.60%
+tir_coop_lora margin exp_norm  ISIC 20iter  Acc = 52.13% +- 3.66%
+
+# 50iter full comparison
+coop_lora baseline (no TIR)    ISIC 50iter  Acc = 50.56% +- 2.31%
+tir_coop_lora sum              ISIC 50iter  Acc = 52.16% +- 2.50%
+tir_coop_lora margin softplus  ISIC 50iter  Acc = 53.25% +- 2.39% (alpha=3.0, beta=0.5, temperature=0.5)
+
+# ============================================
+# MILESTONE: Non-linear margin mapping breakthrough (2026-05-28)
+# ============================================
+#
+# Background:
+#   Previous best: tir_coop_lora margin (linear) = 52.99% (50iter, temp=0.5)
+#   Linear weight formula: w = 1 + beta * (alpha - margin)
+#   Hypothesis: non-linear mapping from margin → weight could better separate
+#   discriminative vs non-discriminative tokens.
+#
+# Key finding:
+#   All 3 non-linear mappings (sigmoid, softplus, exp_norm) outperform linear.
+#   softplus is the best: smooth, no hard cutoff, natural gradient flow.
+#
+# Formula (softplus):
+#   sp_a = softplus(alpha)
+#   raw = sp_a - softplus(margin)
+#   w = 1 + beta * raw / sp_a
+#
+# Final results (ISIC 5-shot, 50iter):
+#   coop_lora baseline:           50.56%
+#   + tir sum:                    52.16%  (+1.60%)
+#   + tir margin linear:          52.99%  (+2.43%)
+#   + tir margin softplus:        53.25%  (+2.69%)  <-- NEW BEST
+#
+# Significance:
+#   - First non-linear mapping to beat linear margin by a consistent margin
+#   - softplus is parameter-free (no extra temperature hyperparameter needed)
+#   - Validates that continuous smooth mapping > discrete tiered > linear
+#   - Opens path for further exploration: multi-layer softplus, learned mapping

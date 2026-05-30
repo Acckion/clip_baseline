@@ -42,7 +42,7 @@ class TIRModule(nn.Module):
     """
     def __init__(self, visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
                  inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1,
-                 high_ratio=0.33, low_ratio=0.33, tier_scale=1.0):
+                 high_ratio=0.33, low_ratio=0.33, tier_scale=1.0, weight_map='linear'):
         super().__init__()
         self.alpha = alpha
         self.beta = beta
@@ -55,6 +55,7 @@ class TIRModule(nn.Module):
         self.high_ratio = high_ratio
         self.low_ratio = low_ratio
         self.tier_scale = tier_scale
+        self.weight_map = weight_map
         self.proj = nn.Linear(visual_dim, text_dim)
         self.ln = nn.LayerNorm(visual_dim)
 
@@ -109,20 +110,36 @@ class TIRModule(nn.Module):
 
             raw_margin = max_sim - neg_sim
             margin_scores = raw_margin / self.temperature
+            m = margin_scores.float()
 
-            weights = torch.ones(B, M, dtype=margin_scores.dtype, device=visual_tokens.device)
-            mask = margin_scores > 0
-
-            if self.inhibit and self.enhance:
-                weights[mask] = 1 - self.beta * (margin_scores[mask] - self.alpha)
-            elif self.inhibit and not self.enhance:
-                weights[mask] = 1 - self.beta * margin_scores[mask]
-            elif not self.inhibit and self.enhance:
-                weights = torch.where(mask,
-                                      1 + self.beta * (self.alpha - margin_scores),
-                                      torch.ones_like(margin_scores))
+            if self.weight_map == 'sigmoid':
+                w = 1 + self.beta * (1 - 2 * torch.sigmoid((m - self.alpha) / self.temperature))
+            elif self.weight_map == 'softplus':
+                sp_a = F.softplus(torch.tensor(self.alpha, dtype=torch.float32, device=m.device))
+                raw = sp_a - F.softplus(m)
+                w = 1 + self.beta * raw / (sp_a + 1e-8)
+            elif self.weight_map == 'relu_norm':
+                raw = F.relu(self.alpha - m)
+                w = 1 + self.beta * raw / (raw.max() + 1e-8)
+            elif self.weight_map == 'exp_norm':
+                raw = torch.exp(-(m - self.alpha) / self.temperature)
+                w = 1 + self.beta * raw / (raw.mean() + 1e-8)
             else:
-                weights = torch.ones_like(margin_scores)
+                weights = torch.ones(B, M, dtype=m.dtype, device=visual_tokens.device)
+                mask = m > 0
+                if self.inhibit and self.enhance:
+                    weights[mask] = 1 - self.beta * (m[mask] - self.alpha)
+                elif self.inhibit and not self.enhance:
+                    weights[mask] = 1 - self.beta * m[mask]
+                elif not self.inhibit and self.enhance:
+                    weights = torch.where(mask,
+                                          1 + self.beta * (self.alpha - m),
+                                          torch.ones_like(m))
+                else:
+                    weights = torch.ones_like(m)
+                w = weights
+
+            weights = w.to(margin_scores.dtype)
 
         elif self.score_mode == 'margin_rank_v2':
             sorted_indices = similarity.argsort(dim=2, descending=True)
@@ -211,7 +228,7 @@ class TIRVisionTransformer(nn.Module):
     """
     def __init__(self, base_visual, tir_layers=[8, 10], visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
                  inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1,
-                 high_ratio=0.33, low_ratio=0.33, tier_scale=1.0):
+                 high_ratio=0.33, low_ratio=0.33, tier_scale=1.0, weight_map='linear'):
         super().__init__()
         self.base_visual = base_visual
         self.tir_layers = tir_layers
@@ -230,7 +247,8 @@ class TIRVisionTransformer(nn.Module):
                 topk_neg_k=topk_neg_k,
                 high_ratio=high_ratio,
                 low_ratio=low_ratio,
-                tier_scale=tier_scale
+                tier_scale=tier_scale,
+                weight_map=weight_map
             )
         self.visual_dim = visual_dim
         self.text_dim = text_dim
@@ -545,7 +563,8 @@ class CustomCLIP(nn.Module):  # CLIP
             topk_neg_k=args.tir_topk_neg_k if hasattr(args, 'tir_topk_neg_k') else 1,
             high_ratio=args.tir_high_ratio if hasattr(args, 'tir_high_ratio') else 0.33,
             low_ratio=args.tir_low_ratio if hasattr(args, 'tir_low_ratio') else 0.33,
-            tier_scale=args.tir_tier_scale if hasattr(args, 'tir_tier_scale') else 1.0
+            tier_scale=args.tir_tier_scale if hasattr(args, 'tir_tier_scale') else 1.0,
+            weight_map=args.tir_weight_map if hasattr(args, 'tir_weight_map') else 'linear'
         )
         self.text_encoder = TextEncoder(clip_model, params)
         self.logit_scale = clip_model.logit_scale

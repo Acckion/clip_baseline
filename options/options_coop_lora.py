@@ -82,6 +82,9 @@ def parse_args(script):
                         help='Temperature for margin scaling (default: 1.0, <1 amplifies margin)')
     parser.add_argument('-tir_topk_neg_k', default=1, type=int,
                         help='Number of top-k negative samples to average (default: 1, use >1 for topk_neg_avg)')
+    parser.add_argument('-tir_weight_map', type=str, default='linear',
+                        choices=['linear', 'sigmoid', 'softplus', 'relu_norm', 'exp_norm'],
+                        help='Weight mapping function for margin mode (default: linear)')
 
     return parser.parse_args()
 
