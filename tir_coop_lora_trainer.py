@@ -355,7 +355,7 @@ class TIRVisionTransformer(nn.Module):
     def __init__(self, base_visual, tir_layers=[8, 10], visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
                  inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1,
                  high_ratio=0.33, low_ratio=0.33, tier_scale=1.0, weight_map='linear',
-                 competition_metric='dominant', consistency_mode='alone'):
+                 competition_metric='dominant', consistency_mode='alone', consistency_alpha=0.5):
         super().__init__()
         self.base_visual = base_visual
         self.tir_layers = tir_layers
@@ -377,7 +377,8 @@ class TIRVisionTransformer(nn.Module):
                 tier_scale=tier_scale,
                 weight_map=weight_map,
                 competition_metric=competition_metric,
-                consistency_mode=consistency_mode
+                consistency_mode=consistency_mode,
+                consistency_alpha=consistency_alpha
             )
         self.visual_dim = visual_dim
         self.text_dim = text_dim
@@ -695,7 +696,8 @@ class CustomCLIP(nn.Module):  # CLIP
             tier_scale=args.tir_tier_scale if hasattr(args, 'tir_tier_scale') else 1.0,
             weight_map=args.tir_weight_map if hasattr(args, 'tir_weight_map') else 'linear',
             competition_metric=args.tir_competition_metric if hasattr(args, 'tir_competition_metric') else 'dominant',
-            consistency_mode=args.tir_consistency_mode if hasattr(args, 'tir_consistency_mode') else 'alone'
+            consistency_mode=args.tir_consistency_mode if hasattr(args, 'tir_consistency_mode') else 'alone',
+            consistency_alpha=args.tir_consistency_alpha if hasattr(args, 'tir_consistency_alpha') else 0.5
         )
         self.text_encoder = TextEncoder(clip_model, params)
         self.logit_scale = clip_model.logit_scale

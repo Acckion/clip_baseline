@@ -94,6 +94,9 @@ def parse_args(script):
                         choices=['alone', 'times_margin'],
                         help='Consistency scoring mode: alone (pairwise cos-sim of K-dim profile only) '
                              'or times_margin (consistency * margin)')
+    parser.add_argument('-tir_consistency_alpha', type=float, default=0.5,
+                        help='Alpha threshold for consistency_alone mode (consistency is in [0,1] range, '
+                             'default 0.5; only used when score_mode=consistency and consistency_mode=alone)')
     parser.add_argument('-tir_probe', type=int, default=0,
                         help='Enable diagnostic probe (txt_margin / proto_margin / flip_rate) '
                              'after the test loop. 0=off, 1=on. (default: 0)')
