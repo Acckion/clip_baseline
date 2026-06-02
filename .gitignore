@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+.Python
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+
+# Virtual env
+venv/
+.venv/
+env/
+
+# Distribution / packaging
+build/
+dist/
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+nohup.out
+
+# Experiment outputs (logs, checkpoints, analyses on server)
+output/
+*.tar
+*.hdf5
+
+# Kilo local runtime (commands/agents live in this repo's Kilo config, not here)
+.kilo/node_modules/
+.kilo/plans/
+.kilo/agent-manager.json
+.kilo/.DS_Store
