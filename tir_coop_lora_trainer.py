@@ -721,6 +721,7 @@ class CustomCLIP(nn.Module):  # CLIP
 
             # image_features = self.image_encoder(image.type(self.dtype))
             image_features = self.image_encoder(image, text_embeddings=text_features, params=params)
+            params.aux_container['img_feat'] = image_features  # for diagnostic probe
 
 
             if sp_img is not None:
@@ -1103,6 +1104,8 @@ def finetune(args, dataset):
             combined = torch.cat([x_a_i, x_b_i], dim=0).cuda()
             output_all = tir_coop_lora_model(combined, params=params)
             output = output_all[n_sup:]
+            # keep img_feat as query-only for the probe
+            params.aux_container['img_feat'] = params.aux_container['img_feat'][n_sup:]
 
         # output = evaluate(args, model, batch_classnames, x_b_i.cuda())
         topk_scores, topk_labels = output.data.topk(1, 1, True, True)
@@ -1140,8 +1143,8 @@ def finetune(args, dataset):
             text_feats = params.aux_container['txt_feat']  # [K, D]
             text_feats = F.normalize(text_feats.float(), dim=-1)
 
-            # query image features
-            qry_feats = output.float()
+            # query image features (use saved features, not logits)
+            qry_feats = params.aux_container['img_feat'].float()  # [Q, D]
             qry_feats_n = F.normalize(qry_feats, dim=-1)
             sim_txt = qry_feats_n @ text_feats.t()  # [Q, K]
             Q = sim_txt.size(0)
