@@ -1157,12 +1157,13 @@ def finetune(args, dataset):
             txt_margin = (correct_sim - wrong_sim).mean().item()
 
             # prototypes (mean of support image features per class)
+            text_feats_orig = params.aux_container['txt_feat']  # fp16 original
             sup_feats = []
             params.aux_container['label'] = y_a_i
             params.aug = False
             for s_i in range(0, x_a_i.shape[0], 64):
                 batch = x_a_i[s_i:s_i+64].cuda()
-                f = tir_coop_lora_model.image_encoder(batch, text_embeddings=text_feats, params=params)
+                f = tir_coop_lora_model.image_encoder(batch, text_embeddings=text_feats_orig, params=params)
                 sup_feats.append(f.float())
             sup_feats = torch.cat(sup_feats, dim=0)  # [N*K, D]
             sup_feats_n = F.normalize(sup_feats, dim=-1)
