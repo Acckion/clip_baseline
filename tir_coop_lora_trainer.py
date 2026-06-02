@@ -1162,7 +1162,7 @@ def finetune(args, dataset):
             params.aux_container['label'] = y_a_i
             params.aug = False
             for s_i in range(0, x_a_i.shape[0], 64):
-                batch = x_a_i[s_i:s_i+64].cuda()
+                batch = x_a_i[s_i:s_i+64].cuda().half()  # match conv1 fp16
                 f = tir_coop_lora_model.image_encoder(batch, text_embeddings=text_feats_orig, params=params)
                 sup_feats.append(f.float())
             sup_feats = torch.cat(sup_feats, dim=0)  # [N*K, D]
