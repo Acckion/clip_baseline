@@ -60,8 +60,8 @@ def parse_args(script):
     parser.add_argument('-visual_attn_drop_rate', default=0.0, type=float)#0.2
     parser.add_argument('-text_attn_drop_rate', default=0.0, type=float)#0.1
 
-    parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank', 'margin_rank_v2', 'margin_tier', 'competition'],
-                        help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression), margin_rank_v2 (rank-based margin), margin_tier (percentile-based tiered scoring), competition (gap * structure metric)')
+    parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank', 'margin_rank_v2', 'margin_tier', 'competition', 'consistency'],
+                        help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression), margin_rank_v2 (rank-based margin), margin_tier (percentile-based tiered scoring), competition (gap * structure metric), consistency (cross-sample class-profile alignment)')
     parser.add_argument('-tir_high_ratio', default=0.33, type=float,
                         help='High-tier token ratio for margin_tier mode (default: 0.33)')
     parser.add_argument('-tir_low_ratio', default=0.33, type=float,
@@ -90,6 +90,10 @@ def parse_args(script):
                         help='Competition structure metric for competition score_mode: '
                              'dominant (gap * max/sum), gini (gap * gini coefficient), '
                              'entropy (gap * (1 - normalized entropy))')
+    parser.add_argument('-tir_consistency_mode', type=str, default='alone',
+                        choices=['alone', 'times_margin'],
+                        help='Consistency scoring mode: alone (pairwise cos-sim of K-dim profile only) '
+                             'or times_margin (consistency * margin)')
     parser.add_argument('-tir_probe', type=int, default=0,
                         help='Enable diagnostic probe (txt_margin / proto_margin / flip_rate) '
                              'after the test loop. 0=off, 1=on. (default: 0)')

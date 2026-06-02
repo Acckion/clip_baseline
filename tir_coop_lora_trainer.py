@@ -43,7 +43,7 @@ class TIRModule(nn.Module):
     def __init__(self, visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
                  inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1,
                  high_ratio=0.33, low_ratio=0.33, tier_scale=1.0, weight_map='linear',
-                 competition_metric='dominant'):
+                 competition_metric='dominant', consistency_mode='alone', consistency_alpha=0.5):
         super().__init__()
         self.alpha = alpha
         self.beta = beta
@@ -58,6 +58,8 @@ class TIRModule(nn.Module):
         self.tier_scale = tier_scale
         self.weight_map = weight_map
         self.competition_metric = competition_metric
+        self.consistency_mode = consistency_mode
+        self.consistency_alpha = consistency_alpha
         self.proj = nn.Linear(visual_dim, text_dim)
         self.ln = nn.LayerNorm(visual_dim)
 
@@ -281,6 +283,62 @@ class TIRModule(nn.Module):
 
             weights = w.to(margin_scores.dtype)
 
+        elif self.score_mode == 'consistency':
+            # Support-Query Consistency: per-position, pairwise cosine similarity
+            # of the [K]-dim class-profile across all samples in the batch.
+            # At test time the trainer batches support+query together so the
+            # "consistency" signal truly spans both sides.
+            s = similarity.float()  # [B, M, K]
+            B, M, K = s.shape
+
+            s_n = F.normalize(s, dim=-1)  # [B, M, K]
+            s_n_perm = s_n.permute(1, 0, 2)  # [M, B, K]
+            sim_matrix = torch.bmm(s_n_perm, s_n_perm.transpose(1, 2))  # [M, B, B]
+            eye_mask = torch.eye(B, device=s.device, dtype=s.dtype).unsqueeze(0)  # [1, B, B]
+            consistency = ((sim_matrix - eye_mask).sum(dim=(1, 2))) / (B * (B - 1))  # [M], range ~[-1/(B-1), 1]
+
+            if self.consistency_mode == 'times_margin':
+                s_avg = s.mean(dim=0)  # [M, K]
+                sorted_s, _ = s_avg.sort(dim=-1, descending=True)
+                margin = sorted_s[:, 0] - sorted_s[:, 1]  # [M]
+                raw_score = consistency * margin
+                alpha_eff = self.alpha
+            else:
+                raw_score = consistency
+                alpha_eff = self.consistency_alpha  # default 0.5 for [0,1]-ish range
+
+            margin_scores = raw_score.unsqueeze(0).expand(B, -1) / self.temperature
+            m = margin_scores
+
+            if self.weight_map == 'sigmoid':
+                w = 1 + self.beta * (1 - 2 * torch.sigmoid((m - alpha_eff) / self.temperature))
+            elif self.weight_map == 'softplus':
+                sp_a = F.softplus(torch.tensor(alpha_eff, dtype=torch.float32, device=m.device))
+                raw = sp_a - F.softplus(m)
+                w = 1 + self.beta * raw / (sp_a + 1e-8)
+            elif self.weight_map == 'relu_norm':
+                raw = F.relu(alpha_eff - m)
+                w = 1 + self.beta * raw / (raw.max() + 1e-8)
+            elif self.weight_map == 'exp_norm':
+                raw = torch.exp(-(m - alpha_eff) / self.temperature)
+                w = 1 + self.beta * raw / (raw.mean() + 1e-8)
+            else:
+                weights = torch.ones(B, M, dtype=m.dtype, device=visual_tokens.device)
+                mask = m > 0
+                if self.inhibit and self.enhance:
+                    weights[mask] = 1 - self.beta * (m[mask] - alpha_eff)
+                elif self.inhibit and not self.enhance:
+                    weights[mask] = 1 - self.beta * m[mask]
+                elif not self.inhibit and self.enhance:
+                    weights = torch.where(mask,
+                                          1 + self.beta * (alpha_eff - m),
+                                          torch.ones_like(m))
+                else:
+                    weights = torch.ones_like(m)
+                w = weights
+
+            weights = w.to(margin_scores.dtype)
+
         else:
             weights = torch.ones(B, M, dtype=torch.float32, device=visual_tokens.device)
 
@@ -297,7 +355,7 @@ class TIRVisionTransformer(nn.Module):
     def __init__(self, base_visual, tir_layers=[8, 10], visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
                  inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1,
                  high_ratio=0.33, low_ratio=0.33, tier_scale=1.0, weight_map='linear',
-                 competition_metric='dominant'):
+                 competition_metric='dominant', consistency_mode='alone'):
         super().__init__()
         self.base_visual = base_visual
         self.tir_layers = tir_layers
@@ -318,7 +376,8 @@ class TIRVisionTransformer(nn.Module):
                 low_ratio=low_ratio,
                 tier_scale=tier_scale,
                 weight_map=weight_map,
-                competition_metric=competition_metric
+                competition_metric=competition_metric,
+                consistency_mode=consistency_mode
             )
         self.visual_dim = visual_dim
         self.text_dim = text_dim
@@ -635,7 +694,8 @@ class CustomCLIP(nn.Module):  # CLIP
             low_ratio=args.tir_low_ratio if hasattr(args, 'tir_low_ratio') else 0.33,
             tier_scale=args.tir_tier_scale if hasattr(args, 'tir_tier_scale') else 1.0,
             weight_map=args.tir_weight_map if hasattr(args, 'tir_weight_map') else 'linear',
-            competition_metric=args.tir_competition_metric if hasattr(args, 'tir_competition_metric') else 'dominant'
+            competition_metric=args.tir_competition_metric if hasattr(args, 'tir_competition_metric') else 'dominant',
+            consistency_mode=args.tir_consistency_mode if hasattr(args, 'tir_consistency_mode') else 'alone'
         )
         self.text_encoder = TextEncoder(clip_model, params)
         self.logit_scale = clip_model.logit_scale
@@ -1038,6 +1098,11 @@ def finetune(args, dataset):
 #print(F.softplus(tir_coop_lora_model.text_encoder.alphas) / F.softplus(tir_coop_lora_model.text_encoder.alphas).sum()); exit()
 
         output = tir_coop_lora_model(x_b_i.cuda(), params=params)#, sp_img=x_a_i.cuda())
+        if args.score_mode == 'consistency':
+            n_sup = x_a_i.shape[0]
+            combined = torch.cat([x_a_i, x_b_i], dim=0).cuda()
+            output_all = tir_coop_lora_model(combined, params=params)
+            output = output_all[n_sup:]
 
         # output = evaluate(args, model, batch_classnames, x_b_i.cuda())
         topk_scores, topk_labels = output.data.topk(1, 1, True, True)
