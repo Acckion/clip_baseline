@@ -42,7 +42,8 @@ class TIRModule(nn.Module):
     """
     def __init__(self, visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
                  inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1,
-                 high_ratio=0.33, low_ratio=0.33, tier_scale=1.0, weight_map='linear'):
+                 high_ratio=0.33, low_ratio=0.33, tier_scale=1.0, weight_map='linear',
+                 competition_metric='dominant'):
         super().__init__()
         self.alpha = alpha
         self.beta = beta
@@ -56,6 +57,7 @@ class TIRModule(nn.Module):
         self.low_ratio = low_ratio
         self.tier_scale = tier_scale
         self.weight_map = weight_map
+        self.competition_metric = competition_metric
         self.proj = nn.Linear(visual_dim, text_dim)
         self.ln = nn.LayerNorm(visual_dim)
 
@@ -213,6 +215,72 @@ class TIRModule(nn.Module):
             weights[mid_mask] = 1.0
             weights[low_mask] = 1 - self.beta * self.tier_scale
 
+        elif self.score_mode == 'competition':
+            # Token competition graph: combine gap with K-class similarity structure
+            # similarity: [B, M, K]
+            s = similarity.float()
+
+            # 1. single-point gap (max - 2nd)
+            sorted_s, _ = s.sort(dim=2, descending=True)
+            gap = sorted_s[:, :, 0] - sorted_s[:, :, 1]  # [B, M]
+
+            # 2. structure metric on the K-class similarity distribution
+            if self.competition_metric == 'dominant':
+                # gap * concentration = gap * (max / sum)
+                concentration = sorted_s[:, :, 0] / (sorted_s.sum(dim=2) + 1e-6)
+                score = gap * concentration
+            elif self.competition_metric == 'gini':
+                # Gini coefficient of softmax distribution (simplified, K=5 stable)
+                p = F.softmax(s, dim=2)
+                K = s.shape[2]
+                sorted_p, _ = p.sort(dim=2, descending=True)
+                cum = sorted_p.cumsum(dim=2)
+                gini = (K + 1 - 2 * cum.sum(dim=2) / (p.sum(dim=2) + 1e-6)) / K
+                score = gap * gini
+            elif self.competition_metric == 'entropy':
+                # gap * (1 - normalized entropy)
+                p = F.softmax(s, dim=2)
+                K = s.shape[2]
+                ent = -(p * (p + 1e-8).log()).sum(dim=2)  # [B, M]
+                max_ent = torch.log(torch.tensor(float(K), device=s.device))
+                concentration = 1 - ent / (max_ent + 1e-8)
+                score = gap * concentration
+            else:
+                score = gap  # fallback to standard margin
+
+            margin_scores = score / self.temperature
+            m = margin_scores
+
+            # 3. reuse existing weight_map logic
+            if self.weight_map == 'sigmoid':
+                w = 1 + self.beta * (1 - 2 * torch.sigmoid((m - self.alpha) / self.temperature))
+            elif self.weight_map == 'softplus':
+                sp_a = F.softplus(torch.tensor(self.alpha, dtype=torch.float32, device=m.device))
+                raw = sp_a - F.softplus(m)
+                w = 1 + self.beta * raw / (sp_a + 1e-8)
+            elif self.weight_map == 'relu_norm':
+                raw = F.relu(self.alpha - m)
+                w = 1 + self.beta * raw / (raw.max() + 1e-8)
+            elif self.weight_map == 'exp_norm':
+                raw = torch.exp(-(m - self.alpha) / self.temperature)
+                w = 1 + self.beta * raw / (raw.mean() + 1e-8)
+            else:
+                weights = torch.ones(B, M, dtype=m.dtype, device=visual_tokens.device)
+                mask = m > 0
+                if self.inhibit and self.enhance:
+                    weights[mask] = 1 - self.beta * (m[mask] - self.alpha)
+                elif self.inhibit and not self.enhance:
+                    weights[mask] = 1 - self.beta * m[mask]
+                elif not self.inhibit and self.enhance:
+                    weights = torch.where(mask,
+                                          1 + self.beta * (self.alpha - m),
+                                          torch.ones_like(m))
+                else:
+                    weights = torch.ones_like(m)
+                w = weights
+
+            weights = w.to(margin_scores.dtype)
+
         else:
             weights = torch.ones(B, M, dtype=torch.float32, device=visual_tokens.device)
 
@@ -228,7 +296,8 @@ class TIRVisionTransformer(nn.Module):
     """
     def __init__(self, base_visual, tir_layers=[8, 10], visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
                  inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1,
-                 high_ratio=0.33, low_ratio=0.33, tier_scale=1.0, weight_map='linear'):
+                 high_ratio=0.33, low_ratio=0.33, tier_scale=1.0, weight_map='linear',
+                 competition_metric='dominant'):
         super().__init__()
         self.base_visual = base_visual
         self.tir_layers = tir_layers
@@ -248,7 +317,8 @@ class TIRVisionTransformer(nn.Module):
                 high_ratio=high_ratio,
                 low_ratio=low_ratio,
                 tier_scale=tier_scale,
-                weight_map=weight_map
+                weight_map=weight_map,
+                competition_metric=competition_metric
             )
         self.visual_dim = visual_dim
         self.text_dim = text_dim
@@ -564,7 +634,8 @@ class CustomCLIP(nn.Module):  # CLIP
             high_ratio=args.tir_high_ratio if hasattr(args, 'tir_high_ratio') else 0.33,
             low_ratio=args.tir_low_ratio if hasattr(args, 'tir_low_ratio') else 0.33,
             tier_scale=args.tir_tier_scale if hasattr(args, 'tir_tier_scale') else 1.0,
-            weight_map=args.tir_weight_map if hasattr(args, 'tir_weight_map') else 'linear'
+            weight_map=args.tir_weight_map if hasattr(args, 'tir_weight_map') else 'linear',
+            competition_metric=args.tir_competition_metric if hasattr(args, 'tir_competition_metric') else 'dominant'
         )
         self.text_encoder = TextEncoder(clip_model, params)
         self.logit_scale = clip_model.logit_scale
@@ -996,6 +1067,78 @@ def finetune(args, dataset):
 
         total_num = total_num + 1
         ####################
+
+    # --- diagnostic probe (txt_margin / proto_margin / flip_rate) ---
+    if getattr(args, 'tir_probe', 0) == 1:
+        with torch.no_grad():
+            tir_coop_lora_model.eval()
+            text_feats = params.aux_container['txt_feat']  # [K, D]
+            text_feats = F.normalize(text_feats.float(), dim=-1)
+
+            # query image features
+            qry_feats = output.float()
+            qry_feats_n = F.normalize(qry_feats, dim=-1)
+            sim_txt = qry_feats_n @ text_feats.t()  # [Q, K]
+            Q = sim_txt.size(0)
+            gt_idx = np.array(y_query)
+            gt_idx_t = torch.tensor(gt_idx, device=sim_txt.device)
+            correct_sim = sim_txt.gather(1, gt_idx_t.unsqueeze(1)).squeeze(1)
+            sim_txt_masked = sim_txt.clone()
+            sim_txt_masked[torch.arange(Q, device=sim_txt.device), gt_idx_t] = -1e9
+            wrong_sim = sim_txt_masked.max(dim=1).values
+            txt_margin = (correct_sim - wrong_sim).mean().item()
+
+            # prototypes (mean of support image features per class)
+            sup_feats = []
+            params.aux_container['label'] = y_a_i
+            params.aug = False
+            for s_i in range(0, x_a_i.shape[0], 64):
+                batch = x_a_i[s_i:s_i+64].cuda()
+                f = tir_coop_lora_model.image_encoder(batch, text_embeddings=text_feats, params=params)
+                sup_feats.append(f.float())
+            sup_feats = torch.cat(sup_feats, dim=0)  # [N*K, D]
+            sup_feats_n = F.normalize(sup_feats, dim=-1)
+            labels = y_a_i[:sup_feats.size(0)].cpu().numpy() if torch.is_tensor(y_a_i) else np.asarray(y_a_i[:sup_feats.size(0)])
+            proto_list = []
+            for c in range(n_way):
+                m = (labels == c)
+                if m.sum() == 0:
+                    proto_list.append(torch.zeros(text_feats.size(1), device=sup_feats_n.device))
+                else:
+                    proto_list.append(sup_feats_n[m].mean(dim=0))
+            prototypes = F.normalize(torch.stack(proto_list, dim=0), dim=-1)  # [K, D]
+            sim_proto = qry_feats_n @ prototypes.t()  # [Q, K]
+            correct_sim_p = sim_proto.gather(1, gt_idx_t.unsqueeze(1)).squeeze(1)
+            sim_proto_masked = sim_proto.clone()
+            sim_proto_masked[torch.arange(Q, device=sim_proto.device), gt_idx_t] = -1e9
+            wrong_sim_p = sim_proto_masked.max(dim=1).values
+            proto_margin = (correct_sim_p - wrong_sim_p).mean().item()
+
+            # flip_rate: resample support 8 times, re-evaluate, count prediction flips
+            rng_state = torch.random.get_rng_state()
+            n_flip_trials = 8
+            orig_pred = sim_txt.argmax(dim=1)
+            flips = 0
+            per_class_indices = []
+            for c in range(n_way):
+                idx_c = np.where(labels == c)[0]
+                per_class_indices.append(idx_c)
+            for _ in range(n_flip_trials):
+                sampled_feats = []
+                for c in range(n_way):
+                    idx_c = per_class_indices[c]
+                    pick = idx_c[torch.randperm(len(idx_c), device='cpu')[:n_support]]
+                    sampled_feats.append(sup_feats_n[pick].mean(dim=0))
+                new_proto = F.normalize(torch.stack(sampled_feats, dim=0), dim=-1)
+                new_sim = qry_feats_n @ new_proto.t()
+                new_pred = new_sim.argmax(dim=1)
+                flips += (new_pred != orig_pred).sum().item()
+            torch.random.set_rng_state(rng_state)
+            flip_rate = flips / (Q * n_flip_trials)
+
+            log_str = dataset[:4] + ' Probe: txt_margin=%.4f proto_margin=%.4f flip_rate=%.4f' % (
+                txt_margin, proto_margin, flip_rate)
+            log(out, log_str)
 
     acc_all = np.asarray(acc_all)
     acc_mean = np.mean(acc_all)
