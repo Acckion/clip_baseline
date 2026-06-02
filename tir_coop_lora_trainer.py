@@ -1138,7 +1138,7 @@ def finetune(args, dataset):
 
     # --- diagnostic probe (txt_margin / proto_margin / flip_rate) ---
     if getattr(args, 'tir_probe', 0) == 1:
-        with torch.no_grad():
+        with torch.no_grad(), torch.amp.autocast(device_type="cuda", dtype=torch.float16):
             tir_coop_lora_model.eval()
             text_feats = params.aux_container['txt_feat']  # [K, D]
             text_feats = F.normalize(text_feats.float(), dim=-1)
