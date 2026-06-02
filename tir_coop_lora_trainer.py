@@ -1152,7 +1152,7 @@ def finetune(args, dataset):
             gt_idx_t = torch.tensor(gt_idx, device=sim_txt.device)
             correct_sim = sim_txt.gather(1, gt_idx_t.unsqueeze(1)).squeeze(1)
             sim_txt_masked = sim_txt.clone()
-            sim_txt_masked[torch.arange(Q, device=sim_txt.device), gt_idx_t] = -1e9
+            sim_txt_masked[torch.arange(Q, device=sim_txt.device), gt_idx_t] = -1e4
             wrong_sim = sim_txt_masked.max(dim=1).values
             txt_margin = (correct_sim - wrong_sim).mean().item()
 
@@ -1179,7 +1179,7 @@ def finetune(args, dataset):
             sim_proto = qry_feats_n @ prototypes.t()  # [Q, K]
             correct_sim_p = sim_proto.gather(1, gt_idx_t.unsqueeze(1)).squeeze(1)
             sim_proto_masked = sim_proto.clone()
-            sim_proto_masked[torch.arange(Q, device=sim_proto.device), gt_idx_t] = -1e9
+            sim_proto_masked[torch.arange(Q, device=sim_proto.device), gt_idx_t] = -1e4
             wrong_sim_p = sim_proto_masked.max(dim=1).values
             proto_margin = (correct_sim_p - wrong_sim_p).mean().item()
 
