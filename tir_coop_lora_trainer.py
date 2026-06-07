@@ -5,6 +5,8 @@ from torch.autograd import Variable
 import torch.optim
 import random
 import os
+import json
+import pandas as pd
 
 import torch.optim
 
@@ -348,6 +350,140 @@ class TIRModule(nn.Module):
         return recalibrated_features
 
 
+def compute_classwise_similarity_and_margin(visual_tokens, text_embeddings):
+    """
+    Compute class-conditioned similarity and margin.
+
+    Args:
+        visual_tokens: [B, M, D] patch tokens (EXCLUDE cls token)
+        text_embeddings: [K, D] normalized text embeddings
+
+    Returns:
+        similarity: [B, M, K] cosine similarities per class
+        classwise_margin: [B, M, K] class-conditioned margins
+    """
+    v_norm = F.normalize(visual_tokens, dim=-1)
+    t_norm = F.normalize(text_embeddings, dim=-1)
+    similarity = torch.matmul(v_norm, t_norm.transpose(-2, -1))
+
+    sorted_sim, _ = similarity.sort(dim=-1, descending=True)
+    pos_sim = sorted_sim[..., 0]
+    neg_sim = sorted_sim[..., 1]
+    classwise_margin = pos_sim - neg_sim
+
+    return similarity, classwise_margin
+
+
+def compute_classwise_weights(classwise_margin, temperature, alpha, beta):
+    """
+    Compute softplus-based class-conditioned weights.
+
+    Args:
+        classwise_margin: [B, M, K] class-conditioned margins
+        temperature: margin temperature (from args.tir_temperature)
+        alpha: margin threshold (from args.tir_alpha)
+        beta: weight penalty strength (from args.tir_beta)
+
+    Returns:
+        weights: [B, M, K] class-conditioned weights
+    """
+    sp_a = F.softplus(torch.tensor(alpha, dtype=torch.float32, device=classwise_margin.device))
+    margin_scores = classwise_margin / temperature
+    raw = sp_a - F.softplus(margin_scores)
+    weights = 1 + beta * raw / (sp_a + 1e-8)
+    weights = torch.clamp(weights, min=0.0, max=2.0)
+    return weights
+
+
+def compute_label_conditioned_margin(similarity, labels):
+    """
+    Compute label-conditioned margin for Diagnostic 2.
+
+    Args:
+        similarity: [B, M, K] cosine similarities
+        labels: [B] ground truth class indices
+
+    Returns:
+        label_margin: [B, M] per-token margin for true class
+    """
+    B, M, K = similarity.shape
+    label_sim = similarity.gather(dim=2, index=labels.unsqueeze(-1).expand(B, M, 1)).squeeze(-1)
+
+    masked_sim = similarity.clone()
+    batch_idx = torch.arange(B, device=similarity.device).unsqueeze(1).expand(B, M)
+    token_idx = torch.arange(M, device=similarity.device).unsqueeze(0).expand(B, M)
+    masked_sim[batch_idx, token_idx, labels.unsqueeze(1).expand(B, M)] = -1e4
+    best_wrong_sim = masked_sim.max(dim=2).values
+
+    label_margin = label_sim - best_wrong_sim
+    return label_margin
+
+
+def aggregate_patch_to_class_topk(patch_logits, weights, token_topk=10):
+    """
+    Aggregate patch-level to class-level using top-k weighted mean.
+
+    Args:
+        patch_logits: [B, M, K] similarity scores
+        weights: [B, M, K] class-conditioned weights
+        token_topk: number of top tokens to average
+
+    Returns:
+        class_scores: [B, K] aggregated scores
+        class_preds: [B] predictions
+    """
+    B, M, K = patch_logits.shape
+    weighted = weights * patch_logits
+
+    topk_vals, _ = torch.topk(weighted, min(token_topk, M), dim=1)
+    class_scores = topk_vals.mean(dim=1)
+    class_preds = class_scores.argmax(dim=-1)
+
+    return class_scores, class_preds
+
+
+def aggregate_patch_to_class_mean(patch_logits, weights):
+    """
+    Aggregate patch-level to class-level using mean (for comparison).
+
+    Args:
+        patch_logits: [B, M, K] similarity scores
+        weights: [B, M, K] class-conditioned weights
+
+    Returns:
+        class_scores: [B, K] aggregated scores
+        class_preds: [B] predictions
+    """
+    weighted = weights * patch_logits
+    class_scores = weighted.mean(dim=1)
+    class_preds = class_scores.argmax(dim=-1)
+    return class_scores, class_preds
+
+
+def compute_margin_statistics(margins):
+    """
+    Compute margin distribution statistics.
+
+    Args:
+        margins: [N, M] per-token margins
+
+    Returns:
+        dict with mean, std, median, p25, p75, positive_ratio, negative_ratio
+    """
+    flat = margins.flatten().float().cpu().numpy()
+    return {
+        'margin_mean': float(np.mean(flat)),
+        'margin_std': float(np.std(flat)),
+        'margin_median': float(np.median(flat)),
+        'margin_p25': float(np.percentile(flat, 25)),
+        'margin_p75': float(np.percentile(flat, 75)),
+        'positive_margin_ratio': float(np.mean(flat > 0)),
+        'negative_margin_ratio': float(np.mean(flat < 0)),
+        'top10_margin_mean': float(np.mean(np.sort(flat)[-10:])),
+        'bottom10_margin_mean': float(np.mean(np.sort(flat)[:10])),
+    }
+
+
 class TIRVisionTransformer(nn.Module):
     """
     Vision Transformer with TIR inserted at specified layers
@@ -414,7 +550,13 @@ class TIRVisionTransformer(nn.Module):
             if i in self.tir_layers and text_embeddings is not None:
                 cls_token = x[0:1, :, :]
                 visual_tokens = x[1:, :, :]
+                if params.aux_container.get('run_diagnostics', False):
+                    params.aux_container[f'pre_tir_patch_layer_{i}'] = visual_tokens.clone()
+                    params.aux_container[f'pre_tir_cls_layer_{i}'] = cls_token.clone()
                 recalibrated = self.tir_modules[str(i)](visual_tokens, text_embeddings)
+                if params.aux_container.get('run_diagnostics', False):
+                    params.aux_container[f'post_tir_patch_layer_{i}'] = recalibrated.clone()
+                    params.aux_container[f'post_tir_cls_layer_{i}'] = cls_token.clone()
                 x = torch.cat([cls_token, recalibrated], dim=0)
 
         x = x.permute(1, 0, 2)
@@ -1211,7 +1353,414 @@ def finetune(args, dataset):
                 txt_margin, proto_margin, flip_rate)
             log(out, log_str)
 
+    if getattr(args, 'run_diagnostics', 0) == 1:
+        os.makedirs(args.diagnostic_save_dir, exist_ok=True)
+        save_dir = args.diagnostic_save_dir
+
+        log_str = f'{dataset[:4]} Running diagnostics...'
+        log(out, log_str)
+
+        diag_episode_results = []
+        diag_margin_stats = {'pre_tir': {}, 'post_tir': {}}
+        diag_bank_stats = []
+
+        diag_iter = min(getattr(args, 'diagnostic_iterations', 20), iter_num)
+
+        for diag_idx in range(diag_iter):
+            data_loader_iter = iter(data_loader)
+            for ep_idx in range(diag_idx + 1):
+                x_diag, y_diag = next(data_loader_iter)
+
+            if params.aug:
+                x_diag_ep = x_diag[0].cuda()
+                y_diag_np = np.array([row[0].item() for row in y_diag[0]])
+            else:
+                x_diag_ep = x_diag.cuda()
+                y_diag_np = np.array([row[0].item() for row in y_diag])
+
+            idxs_diag = y_diag_np.tolist()
+            batch_classnames_diag = [label_names[idx] for idx in idxs_diag]
+
+            clip_model_d = load_clip_to_cpu(args)
+            list_lora_layers_d = apply_lora(args, clip_model_d)
+            tir_model_d = CustomCLIP(args, batch_classnames_diag, clip_model_d, params)
+
+            for name, param in tir_model_d.named_parameters():
+                param.type(torch.float16)
+            for name, param in tir_model_d.named_parameters():
+                if "prompt_learner" not in name and "lora" not in name and "txt_w" not in name and "vpt" not in name and 'txt2visual_proj' not in name and 'ln_1_pos' not in name and 'pos_rate' not in name:
+                    param.requires_grad_(False)
+
+            tir_model_d = tir_model_d.cuda()
+            tir_model_d.eval()
+
+            params.aux_container['run_diagnostics'] = True
+
+            n_query_d = x_diag_ep.size(1) - n_support
+            x_var_d = Variable(x_diag_ep)
+            y_a_i_d = Variable(torch.from_numpy(np.repeat(range(n_way), n_support))).cuda()
+            x_b_i_d = x_var_d[:, n_support:, :, :, :].contiguous().view(n_way * n_query_d, *x_diag_ep.size()[2:])
+            x_a_i_d = x_var_d[:, :n_support, :, :, :].contiguous().view(n_way * n_support, *x_diag_ep.size()[2:])
+            y_query_d = np.repeat(range(n_way), n_query_d)
+
+            text_feats_d = params.aux_container['txt_feat']
+            text_feats_d_norm = F.normalize(text_feats_d.float(), dim=-1)
+
+            output_d = tir_model_d(x_b_i_d.cuda(), params=params)
+            cls_pred_d = output_d.argmax(dim=1).cpu().numpy()
+
+            for layer_i in args.tir_layers:
+                pre_key = f'pre_tir_patch_layer_{layer_i}'
+                post_key = f'post_tir_patch_layer_{layer_i}'
+
+                if pre_key in params.aux_container and post_key in params.aux_container:
+                    pre_tokens = params.aux_container[pre_key].float()
+                    post_tokens = params.aux_container[post_key].float()
+
+                    pre_sim, _ = compute_classwise_similarity_and_margin(pre_tokens, text_feats_d_norm)
+                    post_sim, _ = compute_classwise_similarity_and_margin(post_tokens, text_feats_d_norm)
+
+                    pre_margin = compute_label_conditioned_margin(pre_sim, torch.tensor(y_query_d, device=pre_sim.device))
+                    post_margin = compute_label_conditioned_margin(post_sim, torch.tensor(y_query_d, device=post_sim.device))
+
+                    pre_weights = compute_classwise_weights(pre_sim.max(dim=-1).values.unsqueeze(-1).expand_as(pre_sim), args.tir_temperature, args.tir_alpha, args.tir_beta)
+                    post_weights = compute_classwise_weights(post_sim.max(dim=-1).values.unsqueeze(-1).expand_as(post_sim), args.tir_temperature, args.tir_alpha, args.tir_beta)
+
+                    _, patch_pred_pre = aggregate_patch_to_class_topk(pre_sim, pre_weights, getattr(args, 'diag1_token_topk', 10))
+                    _, patch_pred_post = aggregate_patch_to_class_topk(post_sim, post_weights, getattr(args, 'diag1_token_topk', 10))
+                    patch_pred_pre = patch_pred_pre.cpu().numpy()
+                    patch_pred_post = patch_pred_post.cpu().numpy()
+
+                    for q_idx in range(len(cls_pred_d)):
+                        diag_episode_results.append({
+                            'episode_id': diag_idx,
+                            'query_id': q_idx,
+                            'label': y_query_d[q_idx],
+                            'cls_pred': int(cls_pred_d[q_idx]),
+                            'patch_pred_pre_tir': int(patch_pred_pre[q_idx]),
+                            'patch_pred_post_tir': int(patch_pred_post[q_idx]),
+                            'layer': layer_i,
+                        })
+
+                    pre_margin_np = pre_margin.cpu().numpy()
+                    post_margin_np = post_margin.cpu().numpy()
+
+                    sup_end = n_way * n_support
+                    qry_start = sup_end
+                    qry_end = sup_end + n_way * n_query_d
+
+                    pre_sup_margin = pre_margin_np[:sup_end].flatten()
+                    pre_qry_margin = pre_margin_np[qry_start:qry_end].flatten()
+                    post_sup_margin = post_margin_np[:sup_end].flatten()
+                    post_qry_margin = post_margin_np[qry_start:qry_end].flatten()
+
+                    layer_key = str(layer_i)
+                    if layer_key not in diag_margin_stats['pre_tir']:
+                        diag_margin_stats['pre_tir'][layer_key] = {'support': [], 'query': []}
+                        diag_margin_stats['post_tir'][layer_key] = {'support': [], 'query': []}
+
+                    diag_margin_stats['pre_tir'][layer_key]['support'].extend(pre_sup_margin.tolist())
+                    diag_margin_stats['pre_tir'][layer_key]['query'].extend(pre_qry_margin.tolist())
+                    diag_margin_stats['post_tir'][layer_key]['support'].extend(post_sup_margin.tolist())
+                    diag_margin_stats['post_tir'][layer_key]['query'].extend(post_qry_margin.tolist())
+
+                    raw_bank = build_support_bank(x_a_i_d, tir_model_d, params, text_feats_d_norm, n_way, n_support, purified=False)
+                    purified_bank = build_support_bank(x_a_i_d, tir_model_d, params, text_feats_d_norm, n_way, n_support, purified=True)
+
+                    raw_results = compute_query_bank_matching(x_b_i_d, tir_model_d, params, text_feats_d_norm, raw_bank, y_query_d, args)
+                    purified_results = compute_query_bank_matching(x_b_i_d, tir_model_d, params, text_feats_d_norm, purified_bank, y_query_d, args)
+
+                    for b_idx in range(len(cls_pred_d)):
+                        diag_bank_stats.append({
+                            'episode_id': diag_idx,
+                            'query_id': b_idx,
+                            'label': y_query_d[b_idx],
+                            'cls_pred': int(cls_pred_d[b_idx]),
+                            'raw_bank_pred': int(raw_results['bank_pred'][b_idx]),
+                            'raw_bank_score_true': float(raw_results['bank_score_true'][b_idx]),
+                            'raw_bank_score_cls_pred': float(raw_results['bank_score_cls_pred'][b_idx]),
+                            'raw_bank_score_best_wrong': float(raw_results['bank_score_best_wrong'][b_idx]),
+                            'purified_bank_pred': int(purified_results['bank_pred'][b_idx]),
+                            'purified_bank_score_true': float(purified_results['bank_score_true'][b_idx]),
+                            'purified_bank_score_cls_pred': float(purified_results['bank_score_cls_pred'][b_idx]),
+                            'purified_bank_score_best_wrong': float(purified_results['bank_score_best_wrong'][b_idx]),
+                        })
+
+            params.aux_container['run_diagnostics'] = False
+            del tir_model_d, clip_model_d
+            torch.cuda.empty_cache()
+
+        summary = compute_diagnostic_summary(
+            diag_episode_results, diag_margin_stats, diag_bank_stats,
+            dataset, args
+        )
+
+        with open(os.path.join(save_dir, f'diagnostic_summary_{dataset}.json'), 'w') as f:
+            json.dump(summary, f, indent=2)
+
+        if diag_episode_results:
+            pd.DataFrame(diag_episode_results).to_csv(
+                os.path.join(save_dir, f'cls_patch_complementarity_{dataset}.csv'), index=False
+            )
+
+        margin_rows = []
+        for tir_type in ['pre_tir', 'post_tir']:
+            for layer_key in diag_margin_stats[tir_type]:
+                for split in ['support', 'query']:
+                    margins = np.array(diag_margin_stats[tir_type][layer_key][split])
+                    if len(margins) > 0:
+                        margin_rows.append({
+                            'dataset': dataset,
+                            'tir_type': tir_type,
+                            'layer': layer_key,
+                            'split': split,
+                            'margin_mean': float(np.mean(margins)),
+                            'margin_std': float(np.std(margins)),
+                            'margin_median': float(np.median(margins)),
+                            'positive_margin_ratio': float(np.mean(margins > 0)),
+                            'negative_margin_ratio': float(np.mean(margins < 0)),
+                        })
+        if margin_rows:
+            pd.DataFrame(margin_rows).to_csv(
+                os.path.join(save_dir, f'support_query_margin_stats_{dataset}.csv'), index=False
+            )
+
+        if diag_bank_stats:
+            pd.DataFrame(diag_bank_stats).to_csv(
+                os.path.join(save_dir, f'support_bank_matching_{dataset}.csv'), index=False
+            )
+
+        log_str = f'{dataset[:4]} Diagnostics complete. Summary: {summary.get("summary", "see files")}'
+        log(out, log_str)
+
     acc_all = np.asarray(acc_all)
+
+
+def build_support_bank(support_images, model, params, text_embeddings, n_way, n_shot, purified=False):
+    """
+    Build support evidence bank from support images.
+
+    Args:
+        support_images: [N*K, C, H, W] support images
+        model: tir_coop_lora_model
+        params: params object with aux_container
+        text_embeddings: [K, D] normalized text embeddings
+        n_way: number of ways
+        n_shot: number of shots
+        purified: if True, only keep top-r tokens per class
+
+    Returns:
+        bank: dict mapping class_idx -> [num_tokens, D] tensor
+    """
+    top_r = getattr(params, 'diag3_top_r', 20)
+
+    with torch.no_grad():
+        support_feats = []
+        for s_i in range(0, support_images.shape[0], 64):
+            batch = support_images[s_i:s_i+64]
+            f = model.image_encoder(batch, text_embeddings=text_embeddings, params=params)
+            support_feats.append(f.float())
+        support_feats = torch.cat(support_feats, dim=0)
+
+    labels = torch.tensor(np.repeat(range(n_way), n_shot), device=support_images.device)
+
+    bank = {}
+    for c in range(n_way):
+        mask = (labels == c)
+        class_tokens = []
+        for layer_i in params.tir_layers:
+            pre_key = f'pre_tir_patch_layer_{layer_i}'
+            post_key = f'post_tir_patch_layer_{layer_i}'
+            if pre_key in params.aux_container:
+                tokens = params.aux_container[pre_key][mask].float()
+                class_tokens.append(tokens)
+            if post_key in params.aux_container:
+                tokens = params.aux_container[post_key][mask].float()
+                class_tokens.append(tokens)
+
+        if class_tokens:
+            all_tokens = torch.cat(class_tokens, dim=0)
+        else:
+            all_tokens = support_feats[mask][:, 1:, :]
+
+        if purified and all_tokens.shape[0] > top_r:
+            tokens_norm = F.normalize(all_tokens, dim=-1)
+            text_norm = F.normalize(text_embeddings[c:c+1], dim=-1)
+            sim = torch.matmul(tokens_norm, text_norm.transpose(-2, -1)).squeeze(-1)
+            _, topk_idx = torch.topk(sim, min(top_r, sim.shape[0]), dim=0)
+            all_tokens = all_tokens[topk_idx]
+
+        bank[c] = all_tokens
+
+    return bank
+
+
+def compute_query_bank_matching(query_images, model, params, text_embeddings, support_bank, query_labels, args):
+    """
+    Compute query to support bank matching scores.
+
+    Args:
+        query_images: [Q, C, H, W] query images
+        model: tir_coop_lora_model
+        params: params object
+        text_embeddings: [K, D] normalized text embeddings
+        support_bank: dict mapping class -> [num_tokens, D]
+        query_labels: [Q] ground truth labels
+        args: command line args
+
+    Returns:
+        dict with bank_pred, bank_score_true, bank_score_cls_pred, bank_score_best_wrong
+    """
+    match_topk = getattr(args, 'diag3_match_topk', 5)
+    token_topk = getattr(args, 'diag3_token_topk', 10)
+    top_r = getattr(args, 'diag3_top_r', 20)
+
+    with torch.no_grad():
+        query_feats = []
+        for q_i in range(0, query_images.shape[0], 64):
+            batch = query_images[q_i:q_i+64]
+            f = model.image_encoder(batch, text_embeddings=text_embeddings, params=params)
+            query_feats.append(f.float())
+        query_feats = torch.cat(query_feats, dim=0)
+
+        query_tokens_list = []
+        for layer_i in params.tir_layers:
+            post_key = f'post_tir_patch_layer_{layer_i}'
+            if post_key in params.aux_container:
+                tokens = params.aux_container[post_key].float()
+                query_tokens_list.append(tokens)
+        if query_tokens_list:
+            query_tokens = torch.cat(query_tokens_list, dim=1)
+        else:
+            query_tokens = query_feats[:, 1:, :]
+
+        Q = query_feats.shape[0]
+        K = text_embeddings.shape[0]
+
+        bank_scores = torch.zeros(Q, K, device=query_images.device)
+
+        for c in range(K):
+            bank_tokens = support_bank.get(c, torch.zeros(1, query_tokens.shape[-1], device=query_tokens.device))
+            if bank_tokens.shape[0] == 0:
+                bank_scores[:, c] = -1e4
+                continue
+
+            q_norm = F.normalize(query_tokens, dim=-1)
+            b_norm = F.normalize(bank_tokens, dim=-1)
+
+            sim = torch.matmul(q_norm, b_norm.transpose(-2, -1))
+
+            topk_vals, _ = torch.topk(sim, min(match_topk, sim.shape[-1]), dim=-1)
+            bank_match_scores = topk_vals.mean(dim=-1)
+
+            topk_q_vals, _ = torch.topk(bank_match_scores, min(token_topk, bank_match_scores.shape[-1]), dim=-1)
+            bank_scores[:, c] = topk_q_vals.mean(dim=-1)
+
+        bank_pred = bank_scores.argmax(dim=1).cpu().numpy()
+        query_labels_t = torch.tensor(query_labels, device=bank_scores.device)
+        bank_score_true = bank_scores.gather(1, query_labels_t.unsqueeze(1)).squeeze(1).cpu().numpy()
+        bank_score_cls_pred = bank_scores.gather(1, bank_scores.argmax(dim=1, keepdim=True)).squeeze(1).cpu().numpy()
+
+        bank_scores_masked = bank_scores.clone()
+        bank_scores_masked[torch.arange(Q, device=bank_scores.device), query_labels_t] = -1e4
+        bank_score_best_wrong = bank_scores_masked.max(dim=1).values.cpu().numpy()
+
+    return {
+        'bank_pred': bank_pred,
+        'bank_score_true': bank_score_true,
+        'bank_score_cls_pred': bank_score_cls_pred,
+        'bank_score_best_wrong': bank_score_best_wrong,
+    }
+
+
+def compute_diagnostic_summary(episode_results, margin_stats, bank_stats, dataset, args):
+    """
+    Compute diagnostic summary statistics.
+    """
+    summary = {'dataset': dataset}
+
+    if episode_results:
+        df = pd.DataFrame(episode_results)
+        cls_acc = (df['cls_pred'] == df['label']).mean()
+        patch_pre_acc = (df['patch_pred_pre_tir'] == df['label']).mean()
+        patch_post_acc = (df['patch_pred_post_tir'] == df['label']).mean()
+
+        both_correct = ((df['cls_pred'] == df['label']) & (df['patch_pred_post_tir'] == df['label'])).mean()
+        cls_only_correct = ((df['cls_pred'] == df['label']) & (df['patch_pred_post_tir'] != df['label'])).mean()
+        patch_only_correct = ((df['cls_pred'] != df['label']) & (df['patch_pred_post_tir'] == df['label'])).mean()
+        both_wrong = ((df['cls_pred'] != df['label']) & (df['patch_pred_post_tir'] != df['label'])).mean()
+
+        cls_wrong_df = df[df['cls_pred'] != df['label']]
+        if len(cls_wrong_df) > 0:
+            cls_wrong_patch_correct = (cls_wrong_df['patch_pred_post_tir'] == cls_wrong_df['label']).mean()
+        else:
+            cls_wrong_patch_correct = 0.0
+
+        summary['cls_patch'] = {
+            'cls_acc': float(cls_acc),
+            'patch_pred_pre_tir_acc': float(patch_pre_acc),
+            'patch_pred_post_tir_acc': float(patch_post_acc),
+            'both_correct_ratio': float(both_correct),
+            'cls_only_correct_ratio': float(cls_only_correct),
+            'patch_only_correct_ratio': float(patch_only_correct),
+            'both_wrong_ratio': float(both_wrong),
+            'cls_wrong_patch_correct_ratio': float(cls_wrong_patch_correct),
+            'num_queries': len(df),
+            'num_cls_correct': int((df['cls_pred'] == df['label']).sum()),
+            'num_cls_wrong': int((df['cls_pred'] != df['label']).sum()),
+        }
+
+    margin_summary = {}
+    for tir_type in ['pre_tir', 'post_tir']:
+        for layer_key in margin_stats.get(tir_type, {}):
+            for split in ['support', 'query']:
+                key = f'{tir_type}_{layer_key}_{split}'
+                margins = np.array(margin_stats[tir_type][layer_key][split])
+                if len(margins) > 0:
+                    margin_summary[key] = {
+                        'margin_mean': float(np.mean(margins)),
+                        'margin_std': float(np.std(margins)),
+                        'positive_margin_ratio': float(np.mean(margins > 0)),
+                        'negative_margin_ratio': float(np.mean(margins < 0)),
+                        'count': len(margins),
+                    }
+    summary['support_query_margin'] = margin_summary
+
+    if bank_stats:
+        df_bank = pd.DataFrame(bank_stats)
+
+        for bank_type in ['raw', 'purified']:
+            prefix = f'{bank_type}_bank'
+            bank_acc = (df_bank[f'{prefix}_pred'] == df_bank['label']).mean()
+
+            cls_correct_mask = df_bank['cls_pred'] == df_bank['label']
+            cls_wrong_mask = df_bank['cls_pred'] != df_bank['label']
+
+            bank_acc_cls_correct = df_bank.loc[cls_correct_mask, f'{prefix}_pred'] == df_bank.loc[cls_correct_mask, 'label']
+            bank_acc_cls_wrong = df_bank.loc[cls_wrong_mask, f'{prefix}_pred'] == df_bank.loc[cls_wrong_mask, 'label']
+
+            hard_neg_attr = df_bank[f'{prefix}_score_cls_pred'] > df_bank[f'{prefix}_score_true']
+            hard_neg_attr_cls_correct = hard_neg_attr[cls_correct_mask].mean() if cls_correct_mask.sum() > 0 else 0.0
+            hard_neg_attr_cls_wrong = hard_neg_attr[cls_wrong_mask].mean() if cls_wrong_mask.sum() > 0 else 0.0
+
+            bank_margin_cls_correct = df_bank.loc[cls_correct_mask, f'{prefix}_score_true'].mean() if cls_correct_mask.sum() > 0 else 0.0
+            bank_margin_cls_wrong = df_bank.loc[cls_wrong_mask, f'{prefix}_score_true'].mean() if cls_wrong_mask.sum() > 0 else 0.0
+
+            key = bank_type
+            summary.setdefault('support_bank_matching', {})[key] = {
+                'bank_match_acc': float(bank_acc),
+                'bank_margin_cls_correct': float(bank_margin_cls_correct),
+                'bank_margin_cls_wrong': float(bank_margin_cls_wrong),
+                'hard_negative_attraction_ratio_cls_correct': float(hard_neg_attr_cls_correct),
+                'hard_negative_attraction_ratio_cls_wrong': float(hard_neg_attr_cls_wrong),
+                'num_queries': len(df_bank),
+            }
+
+    summary['summary'] = 'Diagnostic results saved to CSV files'
+    return summary
+
+
+# --- main ---
     acc_mean = np.mean(acc_all)
     acc_std = np.std(acc_all)
     log_str = dataset[:4] + ' %d Test Acc = %4.2f%% +- %4.2f%%' %(iter_num,  acc_mean, 1.96* acc_std/np.sqrt(iter_num))

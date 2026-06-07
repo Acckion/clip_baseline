@@ -101,6 +101,22 @@ def parse_args(script):
                         help='Enable diagnostic probe (txt_margin / proto_margin / flip_rate) '
                              'after the test loop. 0=off, 1=on. (default: 0)')
 
+    parser.add_argument('-run_diagnostics', type=int, default=0,
+                        help='Enable comprehensive diagnostic experiments. 0=off, 1=on. (default: 0)')
+    parser.add_argument('-diagnostic_save_dir', type=str, default='./output/diagnostics',
+                        help='Directory to save diagnostic results (default: ./output/diagnostics)')
+    parser.add_argument('-diagnostic_iterations', type=int, default=20,
+                        help='Number of episodes for diagnostic evaluation (default: 20). '
+                             'Warning: 20 is for debugging only. Final conclusions require at least 200.')
+    parser.add_argument('-diag1_token_topk', type=int, default=10,
+                        help='Top-k tokens for patch score aggregation in Diagnostic 1 (default: 10)')
+    parser.add_argument('-diag3_top_r', type=int, default=20,
+                        help='Top-r patches per class in support evidence bank for Diagnostic 3 (default: 20)')
+    parser.add_argument('-diag3_match_topk', type=int, default=5,
+                        help='Top-k for query-bank matching in Diagnostic 3 (default: 5)')
+    parser.add_argument('-diag3_token_topk', type=int, default=10,
+                        help='Top-k tokens for query-bank aggregation in Diagnostic 3 (default: 10)')
+
     return parser.parse_args()
 
 
