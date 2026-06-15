@@ -65,10 +65,12 @@ class TIRModule(nn.Module):
         self.proj = nn.Linear(visual_dim, text_dim)
         self.ln = nn.LayerNorm(visual_dim)
 
-    def forward(self, visual_tokens, text_embeddings):
+    def forward(self, visual_tokens, text_embeddings, params=None):
         """
         visual_tokens: [B, M, D_v] - B=batch, M=token数, D_v=视觉维度
         text_embeddings: [K, D_t] - K=类数, D_t=文本维度
+        params: optional Params object with aux_container (used by margin_mahalanobis to
+                retrieve pre-computed class statistics via 'tir_class_stats').
         """
         B, M, D_v = visual_tokens.shape
         K = text_embeddings.shape[0]
@@ -144,6 +146,127 @@ class TIRModule(nn.Module):
                 else:
                     weights = torch.ones_like(m)
                 w = weights
+
+            weights = w.to(margin_scores.dtype)
+
+        elif self.score_mode == 'margin_mahalanobis':
+            # Covariance-aware patch margin.
+            #
+            # For each patch z_p, we compute the per-class Mahalanobis distance using
+            # class statistics (mean μ_c, diagonal covariance Σ_c) estimated from the
+            # support set in the same projection space:
+            #
+            #   D_c(z_p) = (z_p - μ_c)^T Σ_c^{-1} (z_p - μ_c)
+            #
+            # Then we find c1 = argmin_c D_c(z_p) and c2 = runner-up, and define
+            #   margin = D_{c2}(z_p) - D_{c1}(z_p)     (larger = clearer class membership)
+            #
+            # NOTE: c1/c2 are taken from the same cosine-based top-1/top-2 selection as
+            # the `margin` mode (so the only change vs cosine-margin is the score formula).
+            # This guarantees a fair apples-to-apples comparison.
+            #
+            # Class statistics must be passed in via `params.aux_container['tir_class_stats']`
+            # as a dict with keys: 'class_mean' [K, D], 'class_cov_diag' [K, D], 'epsilon'.
+            class_stats = params.aux_container.get('tir_class_stats', None) if (params is not None and hasattr(params, 'aux_container')) else None
+            if class_stats is None:
+                # Fallback: behave like cosine margin.
+                all_sim_sorted, _ = similarity.sort(dim=2, descending=True)
+                max_sim = all_sim_sorted[:, :, 0]
+                neg_sim = all_sim_sorted[:, :, 1]
+                raw_margin = max_sim - neg_sim
+                margin_scores = raw_margin / self.temperature
+                m = margin_scores.float()
+                if self.weight_map == 'sigmoid':
+                    w = 1 + self.beta * (1 - 2 * torch.sigmoid((m - self.alpha) / self.temperature))
+                elif self.weight_map == 'softplus':
+                    sp_a = F.softplus(torch.tensor(self.alpha, dtype=torch.float32, device=m.device))
+                    raw = sp_a - F.softplus(m)
+                    w = 1 + self.beta * raw / (sp_a + 1e-8)
+                elif self.weight_map == 'relu_norm':
+                    raw = F.relu(self.alpha - m)
+                    w = 1 + self.beta * raw / (raw.max() + 1e-8)
+                elif self.weight_map == 'exp_norm':
+                    raw = torch.exp(-(m - self.alpha) / self.temperature)
+                    w = 1 + self.beta * raw / (raw.mean() + 1e-8)
+                else:
+                    weights = torch.ones(B, M, dtype=m.dtype, device=visual_tokens.device)
+                    mask = m > 0
+                    if self.inhibit and self.enhance:
+                        weights[mask] = 1 - self.beta * (m[mask] - self.alpha)
+                    elif self.inhibit and not self.enhance:
+                        weights[mask] = 1 - self.beta * m[mask]
+                    elif not self.inhibit and self.enhance:
+                        weights = torch.where(mask,
+                                              1 + self.beta * (self.alpha - m),
+                                              torch.ones_like(m))
+                    else:
+                        weights = torch.ones_like(m)
+                    w = weights
+                margin_scores = raw_margin
+            else:
+                mu_c = class_stats['class_mean']           # [K, D]
+                var_c = class_stats['class_cov_diag']      # [K, D]
+                eps = class_stats.get('epsilon', 1e-4)
+                K = mu_c.shape[0]
+
+                # Use the existing cosine similarity to pick c1/c2 (same as `margin`).
+                # The score formula changes — distance becomes Mahalanobis instead of cosine.
+                proj_norm = F.normalize(projected, dim=-1)             # [B, M, D]
+                # top-1, top-2 class index per patch
+                top1_cls = similarity.argmax(dim=-1)                   # [B, M]
+                # runner-up: mask out top-1 and take argmax
+                mask_top1 = F.one_hot(top1_cls, K).bool()              # [B, M, K]
+                sim_masked = similarity.masked_fill(mask_top1, -1e4)
+                top2_cls = sim_masked.argmax(dim=-1)                   # [B, M]
+
+                # Gather per-patch (μ_{c1}, μ_{c2}) and (Σ_{c1}, Σ_{c2}) vectors.
+                mu_y = torch.gather(mu_c.unsqueeze(0).expand(B, -1, -1), 1,
+                                    top1_cls.unsqueeze(-1).expand(-1, -1, mu_c.shape[-1]))
+                mu_h = torch.gather(mu_c.unsqueeze(0).expand(B, -1, -1), 1,
+                                    top2_cls.unsqueeze(-1).expand(-1, -1, mu_c.shape[-1]))
+                inv_y = 1.0 / (torch.gather(var_c.unsqueeze(0).expand(B, -1, -1), 1,
+                                            top1_cls.unsqueeze(-1).expand(-1, -1, var_c.shape[-1])) + eps)
+                inv_h = 1.0 / (torch.gather(var_c.unsqueeze(0).expand(B, -1, -1), 1,
+                                            top2_cls.unsqueeze(-1).expand(-1, -1, var_c.shape[-1])) + eps)
+
+                # Use the actual visual tokens (NOT projected) for the Mahalanobis distance.
+                # This matches the diagonal-cov assumption on the pre-projection patch features.
+                # For "in projection space" version, replace below with `projected`.
+                z = visual_tokens.float()                            # [B, M, D_v]
+                diff_y = z - mu_y
+                diff_h = z - mu_h
+                D_y = (diff_y * diff_y * inv_y).sum(dim=-1)          # [B, M]
+                D_h = (diff_h * diff_h * inv_h).sum(dim=-1)          # [B, M]
+                margin_scores = (D_h - D_y)                          # [B, M] — larger = patch belongs to c1
+                m = (margin_scores / self.temperature).float()
+
+                # Reuse the SAME softplus / sigmoid / linear weight_map as cosine-margin mode.
+                if self.weight_map == 'sigmoid':
+                    w = 1 + self.beta * (1 - 2 * torch.sigmoid((m - self.alpha) / self.temperature))
+                elif self.weight_map == 'softplus':
+                    sp_a = F.softplus(torch.tensor(self.alpha, dtype=torch.float32, device=m.device))
+                    raw = sp_a - F.softplus(m)
+                    w = 1 + self.beta * raw / (sp_a + 1e-8)
+                elif self.weight_map == 'relu_norm':
+                    raw = F.relu(self.alpha - m)
+                    w = 1 + self.beta * raw / (raw.max() + 1e-8)
+                elif self.weight_map == 'exp_norm':
+                    raw = torch.exp(-(m - self.alpha) / self.temperature)
+                    w = 1 + self.beta * raw / (raw.mean() + 1e-8)
+                else:
+                    weights = torch.ones(B, M, dtype=m.dtype, device=visual_tokens.device)
+                    mask = m > 0
+                    if self.inhibit and self.enhance:
+                        weights[mask] = 1 - self.beta * (m[mask] - self.alpha)
+                    elif self.inhibit and not self.enhance:
+                        weights[mask] = 1 - self.beta * m[mask]
+                    elif not self.inhibit and self.enhance:
+                        weights = torch.where(mask,
+                                              1 + self.beta * (self.alpha - m),
+                                              torch.ones_like(m))
+                    else:
+                        weights = torch.ones_like(m)
+                    w = weights
 
             weights = w.to(margin_scores.dtype)
 
@@ -350,6 +473,97 @@ class TIRModule(nn.Module):
         return recalibrated_features
 
 
+def compute_oracle_class_stats_from_support(support_patches, support_labels, n_way, n_shot,
+                                             cov_type='diagonal', shrinkage_lambda=0.5, epsilon=1e-4):
+    """
+    Compute per-class mean and diagonal covariance from support patch tokens.
+
+    Args:
+        support_patches: [n_way * n_shot, M, D] — patch tokens in the TIR projection space
+                         (D = visual_dim, the pre-projection patch feature dim, e.g. 768).
+                         These are the visual_tokens passed to TIRModule.forward at the
+                         TIR insertion layer.
+        support_labels: [n_way * n_shot] — class indices (0..n_way-1) for each support image.
+        n_way: number of classes.
+        n_shot: support shots per class.
+        cov_type: 'diagonal' | 'shrinkage' | 'shared'
+        shrinkage_lambda: shrinkage intensity (only for cov_type='shrinkage')
+        epsilon: regularization added to diagonal before inverse
+
+    Returns:
+        dict with:
+            'class_mean':   [n_way, D]
+            'class_cov_diag': [n_way, D]
+            'shared_cov_diag': [D] (only if cov_type='shared')
+            'epsilon': float
+            'cov_type': str
+    """
+    d = support_patches.shape[-1]
+    all_means = []
+    all_diag_covs = []
+    all_pooled = []
+
+    for c in range(n_way):
+        mask = support_labels == c
+        class_patches = support_patches[mask]                    # [n_shot, M, D]
+        flat = class_patches.reshape(-1, d).float()             # [n_shot * M, D]
+        all_pooled.append(flat)
+        all_means.append(flat.mean(dim=0))
+        if flat.shape[0] < 2:
+            # Fall back to a tiny jittered covariance to avoid NaN.
+            flat = flat + 1e-3 * torch.randn_like(flat)
+        all_diag_covs.append(flat.var(dim=0, unbiased=True))
+
+    class_mean = torch.stack(all_means)                          # [n_way, D]
+    class_cov_diag = torch.stack(all_diag_covs)                  # [n_way, D]
+    shared_cov_diag = torch.cat(all_pooled, dim=0).var(dim=0, unbiased=True)  # [D]
+
+    if cov_type == 'shrinkage':
+        avg_var = class_cov_diag.mean(dim=-1, keepdim=True)      # [n_way, 1]
+        class_cov_diag = (1 - shrinkage_lambda) * class_cov_diag + shrinkage_lambda * avg_var
+
+    return {
+        'class_mean': class_mean,
+        'class_cov_diag': class_cov_diag,
+        'shared_cov_diag': shared_cov_diag,
+        'epsilon': epsilon,
+        'cov_type': cov_type,
+    }
+
+
+def extract_support_patches_at_tir_layer(model, support_images, support_labels, n_way, n_shot, params,
+                                         tir_layer_idx=10):
+    """
+    Run the support set through the encoder UP TO a TIR layer and return the
+    patch tokens at that layer, organized per class.
+
+    Returns:
+        support_patches: [n_way * n_shot, M, D_v] — patch tokens in the TIR pre-projection space
+    """
+    # Access the underlying CLIP visual encoder
+    base_visual = model.image_encoder.base_visual
+    # Match the trainer's dtype convention: cast support images to model dtype (fp16).
+    support_images = support_images.to(base_visual.conv1.weight.dtype)
+    x = base_visual.conv1(support_images)
+    x = x.reshape(x.shape[0], x.shape[1], -1).permute(0, 2, 1)
+    cls_token = base_visual.class_embedding.to(x.dtype) + torch.zeros(
+        x.shape[0], 1, x.shape[-1], dtype=x.dtype, device=x.device)
+    x = torch.cat([cls_token, x], dim=1)
+    x = x + base_visual.positional_embedding.to(x.dtype)
+    x = base_visual.ln_pre(x)
+    x = x.permute(1, 0, 2)                                       # [M+1, B, D]
+
+    for i, block in enumerate(base_visual.transformer.resblocks):
+        params.aux_container['visual_block_id'] = i
+        x = block(x, is_visual=True, params=params)
+        if i == tir_layer_idx:
+            break
+
+    # x is [M+1, B, D] — discard the CLS token (index 0), keep the M patch tokens.
+    patch_tokens = x[1:, :, :].permute(1, 0, 2)                 # [B, M, D]
+    return patch_tokens
+
+
 def compute_classwise_similarity_and_margin(visual_tokens, text_embeddings):
     """
     Compute class-conditioned similarity and margin.
@@ -553,7 +767,7 @@ class TIRVisionTransformer(nn.Module):
                 if params.aux_container.get('run_diagnostics', False):
                     params.aux_container[f'pre_tir_patch_layer_{i}'] = visual_tokens.clone()
                     params.aux_container[f'pre_tir_cls_layer_{i}'] = cls_token.clone()
-                recalibrated = self.tir_modules[str(i)](visual_tokens, text_embeddings)
+                recalibrated = self.tir_modules[str(i)](visual_tokens, text_embeddings, params=params)
                 if params.aux_container.get('run_diagnostics', False):
                     params.aux_container[f'post_tir_patch_layer_{i}'] = recalibrated.clone()
                     params.aux_container[f'post_tir_cls_layer_{i}'] = cls_token.clone()
@@ -1241,6 +1455,29 @@ def finetune(args, dataset):
         params.aux_container['label'] = torch.tensor(y_query).cuda()
 
 #print(F.softplus(tir_coop_lora_model.text_encoder.alphas) / F.softplus(tir_coop_lora_model.text_encoder.alphas).sum()); exit()
+
+        # === Pre-compute Oracle class stats for margin_mahalanobis mode ===
+        if args.score_mode == 'margin_mahalanobis':
+            try:
+                with torch.no_grad(), torch.amp.autocast(device_type="cuda", dtype=torch.float16):
+                    # Encode support set up to the TIR insertion layer.
+                    support_labels_ep = torch.arange(n_way, device='cuda').repeat_interleave(n_support)
+                    sup_patches = extract_support_patches_at_tir_layer(
+                        tir_coop_lora_model, x_a_i.cuda(), support_labels_ep,
+                        n_way, n_support, params,
+                        tir_layer_idx=getattr(args, 'tir_oracle_layer', 10))
+                    oracle_stats = compute_oracle_class_stats_from_support(
+                        sup_patches, support_labels_ep, n_way, n_support,
+                        cov_type=getattr(args, 'tir_oracle_cov_type', 'diagonal'),
+                        shrinkage_lambda=getattr(args, 'tir_oracle_shrinkage_lambda', 0.5),
+                        epsilon=getattr(args, 'tir_oracle_epsilon', 1e-4))
+                    params.aux_container['tir_class_stats'] = oracle_stats
+            except Exception as e:
+                print(f'[Oracle stats] failed: {e}')
+                import traceback; traceback.print_exc()
+                params.aux_container.pop('tir_class_stats', None)
+        else:
+            params.aux_container.pop('tir_class_stats', None)
 
         output = tir_coop_lora_model(x_b_i.cuda(), params=params)#, sp_img=x_a_i.cuda())
         if args.score_mode == 'consistency':

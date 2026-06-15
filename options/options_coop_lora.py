@@ -60,8 +60,8 @@ def parse_args(script):
     parser.add_argument('-visual_attn_drop_rate', default=0.0, type=float)#0.2
     parser.add_argument('-text_attn_drop_rate', default=0.0, type=float)#0.1
 
-    parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank', 'margin_rank_v2', 'margin_tier', 'competition', 'consistency'],
-                        help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression), margin_rank_v2 (rank-based margin), margin_tier (percentile-based tiered scoring), competition (gap * structure metric), consistency (cross-sample class-profile alignment)')
+    parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank', 'margin_rank_v2', 'margin_tier', 'competition', 'consistency', 'margin_mahalanobis'],
+                        help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression), margin_rank_v2 (rank-based margin), margin_tier (percentile-based tiered scoring), competition (gap * structure metric), consistency (cross-sample class-profile alignment), margin_mahalanobis (covariance-aware patch margin, requires -tir_oracle_stats)')
     parser.add_argument('-tir_high_ratio', default=0.33, type=float,
                         help='High-tier token ratio for margin_tier mode (default: 0.33)')
     parser.add_argument('-tir_low_ratio', default=0.33, type=float,
@@ -101,6 +101,18 @@ def parse_args(script):
                         help='Enable diagnostic probe (txt_margin / proto_margin / flip_rate) '
                              'after the test loop. 0=off, 1=on. (default: 0)')
 
+    ### TIR Oracle Covariance (only used when score_mode=margin_mahalanobis) ###
+    parser.add_argument('-tir_oracle_cov_type', type=str, default='diagonal',
+                        choices=['diagonal', 'shrinkage', 'shared'],
+                        help='Covariance type for margin_mahalanobis (default: diagonal)')
+    parser.add_argument('-tir_oracle_shrinkage_lambda', type=float, default=0.5,
+                        help='Shrinkage intensity for tir_oracle_cov_type=shrinkage (default: 0.5)')
+    parser.add_argument('-tir_oracle_epsilon', type=float, default=1e-4,
+                        help='Epsilon regularizer for covariance inverse (default: 1e-4)')
+    parser.add_argument('-tir_oracle_layer', type=int, default=10,
+                        help='Encoder block index to extract support patch tokens for stats (default: 10, '
+                             'matches the deepest TIR insertion layer).')
+
     parser.add_argument('-run_diagnostics', type=int, default=0,
                         help='Enable comprehensive diagnostic experiments. 0=off, 1=on. (default: 0)')
     parser.add_argument('-diagnostic_save_dir', type=str, default='./output/diagnostics',
@@ -116,6 +128,132 @@ def parse_args(script):
                         help='Top-k for query-bank matching in Diagnostic 3 (default: 5)')
     parser.add_argument('-diag3_token_topk', type=int, default=10,
                         help='Top-k tokens for query-bank aggregation in Diagnostic 3 (default: 10)')
+
+    ### RW-CPAC ###
+    parser.add_argument('--rw_cpac_lambda_comp', default=0.0, type=float,
+                        help='λ_c: risk-weighted competition loss weight (0=disabled)')
+    parser.add_argument('--rw_cpac_lambda_preserve', default=0.0, type=float,
+                        help='λ_p: single-anchor semantic preservation weight')
+    parser.add_argument('--rw_cpac_lambda_struct', default=0.0, type=float,
+                        help='λ_s: risk-aware text structure preservation weight')
+    parser.add_argument('--rw_cpac_margin', default=0.2, type=float,
+                        help='γ: hard-negative margin threshold for competition loss')
+    parser.add_argument('--rw_cpac_risk_mode', default='softmax', type=str,
+                        choices=['softmax', 'softplus'],
+                        help='risk computation mode: softmax or softplus')
+    parser.add_argument('--rw_cpac_anchor_lr', default=1e-3, type=float,
+                        help='learning rate for anchor delta residual')
+    parser.add_argument('--rw_cpac_align', action='store_true',
+                        help='pure text-prototype alignment control (α learnable)')
+
+    ### Pairwise hard-negative margin loss ###
+    parser.add_argument('--pair_margin_enabled', action='store_true',
+                        help='enable pairwise hard-negative margin loss (0=disabled)')
+    parser.add_argument('--pair_margin_alpha', default=0.1, type=float,
+                        help='weight for pairwise hard-negative margin loss')
+    parser.add_argument('--pair_margin_gamma', default=0.1, type=float,
+                        help='target margin between positive and hardest negative logit')
+
+    ### MAPS / MFSS (Margin Sharpening) ###
+    parser.add_argument('--margin_mode', default='none', type=str,
+                        choices=['none', 'maps', 'mfss'],
+                        help='margin sharpening mode: none, maps, mfss')
+    parser.add_argument('--margin_alpha', default=0.2, type=float,
+                        help='sharpening/sculpting strength')
+    parser.add_argument('--margin_tau', default=0.5, type=float,
+                        help='temperature for MFSS sigmoid')
+
+    ### Support-Query Margin Gap Diagnostic ###
+    parser.add_argument('--analysis_sq_margin_gap', action='store_true',
+                        help='compute support vs query margin gap diagnostic')
+
+    ### Patch-Level Boundary Transport (PBT) ###
+    parser.add_argument('--pbt_enabled', action='store_true',
+                        help='enable inference-time patch-level boundary transport')
+    parser.add_argument('--pbt_lambda', default=0.05, type=float,
+                        help='transport strength')
+    parser.add_argument('--pbt_tau', default=0.1, type=float,
+                        help='ambiguity temperature')
+    parser.add_argument('--pbt_gate_type', default='hard', type=str,
+                        choices=['hard', 'soft'],
+                        help='sample-level gate type')
+    parser.add_argument('--pbt_gate_min', default=0.0, type=float,
+                        help='gate lower bound on cosine margin')
+    parser.add_argument('--pbt_gate_max', default=0.5, type=float,
+                        help='gate upper bound on cosine margin')
+    parser.add_argument('--pbt_gate_tau', default=0.1, type=float,
+                        help='soft gate temperature')
+    parser.add_argument('--pbt_ambiguity_type', default='exp', type=str,
+                        choices=['exp', 'sigmoid'],
+                        help='patch ambiguity weight form')
+    parser.add_argument('--pbt_margin_space', default='cosine', type=str,
+                        choices=['cosine', 'scaled_logit'],
+                        help='margin space for patch ambiguity')
+    parser.add_argument('--pbt_use_margin_weighting', action='store_true',
+                        help='use CLS-similar top-k patch selection for aggregation')
+
+    ### Reliability-Guided PBT (RG-PBT) ###
+    parser.add_argument('--rg_pbt_enabled', action='store_true',
+                        help='enable reliability-guided bidirectional PBT')
+    parser.add_argument('--rg_pbt_gate_max', default=0.1, type=float,
+                        help='gate upper bound on cosine margin')
+    parser.add_argument('--rg_pbt_lambda', default=0.01, type=float,
+                        help='transport strength')
+    parser.add_argument('--rg_pbt_tau', default=0.1, type=float,
+                        help='ambiguity temperature')
+    parser.add_argument('--rg_pbt_reliability_alpha', default=0.5, type=float,
+                        help='weight for global feature in reliability score')
+    parser.add_argument('--rg_pbt_reliability_threshold', default=0.02, type=float,
+                        help='min reliability difference to allow transport')
+    parser.add_argument('--rg_pbt_allow_top2_direction', action='store_true',
+                        help='allow transport toward top-2 when top-2 is more reliable')
+
+    ### Oracle Covariance Margin ###
+    parser.add_argument('--oracle_margin_enabled', action='store_true',
+                        help='enable oracle covariance margin experiment')
+    parser.add_argument('--oracle_margin_type', default='cosine', type=str,
+                        choices=['cosine', 'mahalanobis', 'nll'],
+                        help='patch margin type: cosine (baseline), mahalanobis, nll')
+    parser.add_argument('--oracle_cov_type', default='diagonal', type=str,
+                        choices=['diagonal', 'shrinkage', 'shared'],
+                        help='covariance type for oracle margin')
+    parser.add_argument('--oracle_shrinkage_lambda', default=0.5, type=float,
+                        help='shrinkage intensity for oracle covariance')
+    parser.add_argument('--oracle_epsilon', default=1e-4, type=float,
+                        help='regularization epsilon for covariance inverse')
+    # Stage 2: inference-time weighting
+    parser.add_argument('--oracle_infer_weight', action='store_true',
+                        help='enable oracle inference-time patch reweighting')
+    parser.add_argument('--oracle_infer_tau', default=0.1, type=float,
+                        help='temperature for oracle inference weighting')
+    # Stage 3: sample-level reweighting
+    parser.add_argument('--oracle_boundary_reweight', action='store_true',
+                        help='enable oracle boundary-aware sample reweighting')
+    parser.add_argument('--oracle_boundary_delta', default=0.0, type=float,
+                        help='margin threshold for boundary patch detection')
+    parser.add_argument('--oracle_boundary_alpha', default=0.5, type=float,
+                        help='reweighting strength for boundary samples')
+    # Stage 4: boundary-patch contrastive loss
+    parser.add_argument('--oracle_boundary_contrastive', action='store_true',
+                        help='enable oracle boundary-patch contrastive loss')
+    parser.add_argument('--oracle_bc_delta_pos', default=0.1, type=float,
+                        help='positive margin threshold for reliable patches')
+    parser.add_argument('--oracle_bc_delta_neg', default=0.1, type=float,
+                        help='negative margin threshold for reliable patches')
+    parser.add_argument('--oracle_bc_gamma', default=0.1, type=float,
+                        help='margin gap for contrastive loss')
+    parser.add_argument('--oracle_bc_beta', default=0.1, type=float,
+                        help='loss weight for boundary contrastive loss')
+
+    ### TIR score mode & normalization ###
+    parser.add_argument('--tir_score_mode', default='cosine', type=str,
+                        choices=['cosine', 'patch_cov'],
+                        help='TIR patch score: cosine (existing) or patch_cov (oracle patch-level Mahalanobis)')
+    parser.add_argument('--tir_score_norm', default='rank', type=str,
+                        choices=['rank', 'minmax', 'zscore', 'none'],
+                        help='per-image margin normalization applied before softmax weighting')
+    parser.add_argument('--tir_diag_topk', default=0, type=int,
+                        help='if >0, restrict patch-cov stats to top-k patches per image by CLS affinity')
 
     return parser.parse_args()
 
