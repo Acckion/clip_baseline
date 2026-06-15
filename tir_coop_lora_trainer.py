@@ -168,6 +168,20 @@ class TIRModule(nn.Module):
             # Class statistics must be passed in via `params.aux_container['tir_class_stats']`
             # as a dict with keys: 'class_mean' [K, D], 'class_cov_diag' [K, D], 'epsilon'.
             class_stats = params.aux_container.get('tir_class_stats', None) if (params is not None and hasattr(params, 'aux_container')) else None
+            # If class_stats covers more classes than the current episode, slice to the
+            # episode's active classes via `tir_active_class_indices` (a list of original-class
+            # indices of length n_way). Without this, top-1/top-2 indices in [0, n_way-1]
+            # would index into a too-large mu_c.
+            if class_stats is not None and 'tir_active_class_indices' in params.aux_container:
+                active_idx = params.aux_container['tir_active_class_indices']
+                if active_idx is not None and class_stats['class_mean'].shape[0] != len(active_idx):
+                    class_stats = {
+                        'class_mean': class_stats['class_mean'][active_idx],
+                        'class_cov_diag': class_stats['class_cov_diag'][active_idx],
+                        'shared_cov_diag': class_stats['shared_cov_diag'],
+                        'epsilon': class_stats['epsilon'],
+                        'cov_type': class_stats['cov_type'],
+                    }
             if class_stats is None:
                 # Fallback: behave like cosine margin.
                 all_sim_sorted, _ = similarity.sort(dim=2, descending=True)
@@ -529,6 +543,115 @@ def compute_oracle_class_stats_from_support(support_patches, support_labels, n_w
         'epsilon': epsilon,
         'cov_type': cov_type,
     }
+
+
+def compute_oracle_class_stats_from_all_target_samples(
+    model, dataset_json_path, params,
+    tir_layer_idx=10, batch_size=64, num_workers=4,
+    max_per_class=0, device='cuda',
+):
+    """
+    Encode ALL labeled samples in the target-domain dataset and return per-class
+    Oracle statistics (mean + diagonal covariance) in the TIR pre-projection space.
+
+    This is the upper-bound oracle setting: it uses the entire labeled pool (e.g.
+    novel.json with ~10k images on ISIC) to estimate per-class mean and covariance,
+    including the test query samples. It validates the score formula in isolation
+    from 5-shot covariance noise.
+
+    Args:
+        model: trainer model (must have .image_encoder.base_visual)
+        dataset_json_path: path to novel.json (must have image_names + image_labels)
+        params: Params object with aux_container (passed to encoder blocks)
+        tir_layer_idx: which ViT block to extract patch tokens at (default 10)
+        batch_size: encoding batch size
+        num_workers: DataLoader workers
+        max_per_class: if >0, randomly subsample to at most this many per class (default 0=unlimited)
+        device: 'cuda' or 'cpu'
+
+    Returns:
+        dict: { 'class_mean': [K, D], 'class_cov_diag': [K, D], 'shared_cov_diag': [D],
+                'epsilon': float, 'cov_type': 'diagonal', 'per_class_N': [K] }
+    """
+    from data.dataset import SimpleDataset
+    from data.datamgr import TransformLoader
+    from torch.utils.data import DataLoader, Subset
+    import numpy as np
+
+    with open(dataset_json_path) as f:
+        meta = json.load(f)
+    image_labels = meta['image_labels']
+    n_total = len(image_labels)
+    K = len(set(image_labels))
+
+    # Build dataset
+    transform = TransformLoader(224).get_composed_transform(aug=False)
+    dataset = SimpleDataset(dataset_json_path, transform)
+
+    # Optional per-class subsampling
+    if max_per_class > 0:
+        rng = np.random.RandomState(0)
+        keep = []
+        for c in range(K):
+            idx_c = [i for i, l in enumerate(image_labels) if l == c]
+            if len(idx_c) > max_per_class:
+                idx_c = sorted(rng.choice(idx_c, max_per_class, replace=False).tolist())
+            keep.extend(idx_c)
+        keep = sorted(keep)
+        dataset = Subset(dataset, keep)
+        n_total = len(keep)
+
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False,
+                        num_workers=num_workers, pin_memory=True)
+
+    # Encode all images
+    base_visual = model.image_encoder.base_visual
+    target_dtype = base_visual.conv1.weight.dtype
+    all_patches = []
+    all_labels = []
+    model.eval()
+    print(f'[Oracle-all] encoding {n_total} images through encoder up to layer {tir_layer_idx}...')
+    with torch.no_grad(), torch.amp.autocast(device_type='cuda', dtype=torch.float16):
+        for batch_idx, (imgs, labels) in enumerate(loader):
+            imgs = imgs.to(device, non_blocking=True).to(target_dtype)
+            x = base_visual.conv1(imgs)
+            x = x.reshape(x.shape[0], x.shape[1], -1).permute(0, 2, 1)
+            cls = base_visual.class_embedding.to(x.dtype) + torch.zeros(
+                x.shape[0], 1, x.shape[-1], dtype=x.dtype, device=x.device)
+            x = torch.cat([cls, x], dim=1)
+            x = x + base_visual.positional_embedding.to(x.dtype)
+            x = base_visual.ln_pre(x)
+            x = x.permute(1, 0, 2)
+            for i, block in enumerate(base_visual.transformer.resblocks):
+                params.aux_container['visual_block_id'] = i
+                x = block(x, is_visual=True, params=params)
+                if i == tir_layer_idx:
+                    break
+            patches = x[1:, :, :].permute(1, 0, 2).float().cpu()   # [B, 196, D]
+            all_patches.append(patches)
+            all_labels.append(labels)
+            if (batch_idx + 1) % 10 == 0:
+                print(f'  [Oracle-all] batch {batch_idx+1}/{(n_total + batch_size - 1) // batch_size}')
+
+    all_patches = torch.cat(all_patches, dim=0)         # [N_total, 196, D]
+    all_labels = torch.cat(all_labels, dim=0)           # [N_total]
+    print(f'[Oracle-all] encoded {all_patches.shape[0]} images, '
+          f'patch dim = {all_patches.shape[-1]}')
+
+    # Compute per-class stats using existing helper
+    n_per_class = [(all_labels == c).sum().item() for c in range(K)]
+    print(f'[Oracle-all] per-class N: {n_per_class}')
+
+    # Pass max-per-class as the "n_shot" placeholder (it's only used to dimension things)
+    stats = compute_oracle_class_stats_from_support(
+        all_patches, all_labels, n_way=K, n_shot=max(n_per_class),
+        cov_type='diagonal', shrinkage_lambda=0.0, epsilon=1e-4)
+    # Move tensors to GPU for downstream TIR forward (avoid CPU/CUDA mismatch).
+    stats['class_mean'] = stats['class_mean'].to(device)
+    stats['class_cov_diag'] = stats['class_cov_diag'].to(device)
+    stats['shared_cov_diag'] = stats['shared_cov_diag'].to(device)
+    stats['per_class_N'] = n_per_class
+    return stats
 
 
 def extract_support_patches_at_tir_layer(model, support_images, support_labels, n_way, n_shot, params,
@@ -1306,7 +1429,10 @@ def finetune(args, dataset):
         else:
             idxs = [row[0].item() for row in y]
         batch_classnames = [label_names[idx] for idx in idxs]
-        
+        # Store the original (7-way) class indices for this 5-way episode. Used by margin_mahalanobis
+        # to slice full-pool Oracle stats down to just the 5 active classes.
+        params.aux_container['tir_active_class_indices'] = list(idxs)
+
         clip_model = load_clip_to_cpu(args)
         list_lora_layers = apply_lora(args, clip_model)
         tir_coop_lora_model = CustomCLIP(args, batch_classnames, clip_model, params)
@@ -1458,24 +1584,50 @@ def finetune(args, dataset):
 
         # === Pre-compute Oracle class stats for margin_mahalanobis mode ===
         if args.score_mode == 'margin_mahalanobis':
-            try:
-                with torch.no_grad(), torch.amp.autocast(device_type="cuda", dtype=torch.float16):
-                    # Encode support set up to the TIR insertion layer.
-                    support_labels_ep = torch.arange(n_way, device='cuda').repeat_interleave(n_support)
-                    sup_patches = extract_support_patches_at_tir_layer(
-                        tir_coop_lora_model, x_a_i.cuda(), support_labels_ep,
-                        n_way, n_support, params,
-                        tir_layer_idx=getattr(args, 'tir_oracle_layer', 10))
-                    oracle_stats = compute_oracle_class_stats_from_support(
-                        sup_patches, support_labels_ep, n_way, n_support,
-                        cov_type=getattr(args, 'tir_oracle_cov_type', 'diagonal'),
-                        shrinkage_lambda=getattr(args, 'tir_oracle_shrinkage_lambda', 0.5),
-                        epsilon=getattr(args, 'tir_oracle_epsilon', 1e-4))
+            use_all = getattr(args, 'tir_oracle_use_all_samples', False)
+            cache_key = 'tir_oracle_all_stats_cached'
+            if use_all and cache_key in params.aux_container:
+                # Cached: reuse across episodes.
+                params.aux_container['tir_class_stats'] = params.aux_container[cache_key]
+            elif use_all:
+                # One-time offline encoding of the full labeled target-domain pool.
+                try:
+                    pool_path = os.path.join(args.data_path, args.dataset, 'novel.json')
+                    print(f'[Oracle-all] encoding full pool from {pool_path}...')
+                    oracle_stats = compute_oracle_class_stats_from_all_target_samples(
+                        tir_coop_lora_model, pool_path, params,
+                        tir_layer_idx=getattr(args, 'tir_oracle_layer', 10),
+                        batch_size=64, num_workers=4,
+                        max_per_class=getattr(args, 'tir_oracle_pool_max_per_class', 0),
+                        device='cuda')
+                    print(f'[Oracle-all] stats ready: class_mean {tuple(oracle_stats["class_mean"].shape)}, '
+                          f'class_cov_diag {tuple(oracle_stats["class_cov_diag"].shape)}, '
+                          f'per_class_N={oracle_stats["per_class_N"]}')
+                    params.aux_container[cache_key] = oracle_stats
                     params.aux_container['tir_class_stats'] = oracle_stats
-            except Exception as e:
-                print(f'[Oracle stats] failed: {e}')
-                import traceback; traceback.print_exc()
-                params.aux_container.pop('tir_class_stats', None)
+                except Exception as e:
+                    print(f'[Oracle-all] encoding failed: {e}')
+                    import traceback; traceback.print_exc()
+                    params.aux_container.pop('tir_class_stats', None)
+            else:
+                # Per-episode 5-shot encoding (original behavior).
+                try:
+                    with torch.no_grad(), torch.amp.autocast(device_type="cuda", dtype=torch.float16):
+                        support_labels_ep = torch.arange(n_way, device='cuda').repeat_interleave(n_support)
+                        sup_patches = extract_support_patches_at_tir_layer(
+                            tir_coop_lora_model, x_a_i.cuda(), support_labels_ep,
+                            n_way, n_support, params,
+                            tir_layer_idx=getattr(args, 'tir_oracle_layer', 10))
+                        oracle_stats = compute_oracle_class_stats_from_support(
+                            sup_patches, support_labels_ep, n_way, n_support,
+                            cov_type=getattr(args, 'tir_oracle_cov_type', 'diagonal'),
+                            shrinkage_lambda=getattr(args, 'tir_oracle_shrinkage_lambda', 0.5),
+                            epsilon=getattr(args, 'tir_oracle_epsilon', 1e-4))
+                        params.aux_container['tir_class_stats'] = oracle_stats
+                except Exception as e:
+                    print(f'[Oracle stats] failed: {e}')
+                    import traceback; traceback.print_exc()
+                    params.aux_container.pop('tir_class_stats', None)
         else:
             params.aux_container.pop('tir_class_stats', None)
 

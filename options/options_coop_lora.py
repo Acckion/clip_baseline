@@ -112,6 +112,14 @@ def parse_args(script):
     parser.add_argument('-tir_oracle_layer', type=int, default=10,
                         help='Encoder block index to extract support patch tokens for stats (default: 10, '
                              'matches the deepest TIR insertion layer).')
+    parser.add_argument('-tir_oracle_use_all_samples', action='store_true',
+                        help='Use the FULL labeled target-domain pool (e.g. novel.json with ~10k images on ISIC) '
+                             'to estimate per-class mean and covariance, instead of just the 5-shot support. '
+                             'This is the upper-bound oracle setting: it includes the test query samples in the stats. '
+                             'Only used when score_mode=margin_mahalanobis. Default: off (use 5-shot support).')
+    parser.add_argument('-tir_oracle_pool_max_per_class', type=int, default=0,
+                        help='If >0, randomly subsample the oracle pool to at most this many images per class. '
+                             'Useful to limit GPU memory. 0=unlimited (default: 0).')
 
     parser.add_argument('-run_diagnostics', type=int, default=0,
                         help='Enable comprehensive diagnostic experiments. 0=off, 1=on. (default: 0)')
