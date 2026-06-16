@@ -289,16 +289,15 @@ def classify_image_mean_cosine(qry_norm: np.ndarray, proto_dir: np.ndarray) -> T
 
 
 def classify_image_mean_euclidean_norm(qry_norm: np.ndarray, proto_dir: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """C. image_mean_euclidean_norm. distance = ||qry - proto||^2 on L2 features."""
-    # |q|^2 + |p|^2 - 2 q.p, with |q|=|p|=1, = 2 - 2 cos
-    diff = qry_norm - proto_dir
-    dist = (diff * diff).sum(axis=1, keepdims=True) - (qry_norm @ proto_dir.T)  # placeholder, replaced
-    # cleaner:
+    """C. image_mean_euclidean_norm. distance = ||qry - proto||^2 on L2 features.
+
+    For unit vectors, ||q - p||^2 = 2 - 2 cos(q, p), so this matches image_mean_cosine.
+    """
     dist = np.sum(qry_norm ** 2, axis=1, keepdims=True) \
         + np.sum(proto_dir ** 2, axis=1, keepdims=True).T \
         - 2.0 * (qry_norm @ proto_dir.T)
     pred = dist.argmin(axis=1)
-    return -dist, pred   # return -distance as score (higher = better)
+    return -dist, pred
 
 
 def classify_image_mean_euclidean_raw(qry_raw: np.ndarray, proto_raw: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -312,11 +311,11 @@ def classify_image_mean_euclidean_raw(qry_raw: np.ndarray, proto_raw: np.ndarray
 
 def classify_shared_diag_maha(qry: np.ndarray, stats: ClassStats, eps: float) -> Tuple[np.ndarray, np.ndarray]:
     """E/H. shared_diag_maha. D = sum_d (x-mu_c)^2 / (shared_var_d + eps)."""
-    var = stats.shared_var + eps
-    inv = 1.0 / var
-    diff = qry[:, None, :] - stats.mean[None, :, :]
-    d2 = (diff * diff) * inv[None, None, :]
-    dist = d2.sum(axis=2)  # [N, K]
+    var = stats.shared_var + eps                          # [D]
+    inv = 1.0 / var                                       # [D]
+    diff = qry[:, None, :] - stats.mean[None, :, :]       # [N, K, D]
+    d2 = (diff * diff) * inv                              # broadcast [D] to last axis
+    dist = d2.sum(axis=2)                                 # [N, K]
     pred = dist.argmin(axis=1)
     return -dist, pred
 
@@ -326,7 +325,7 @@ def classify_class_diag_maha(qry: np.ndarray, stats: ClassStats, eps: float) -> 
     var = stats.var + eps
     inv = 1.0 / var
     diff = qry[:, None, :] - stats.mean[None, :, :]
-    d2 = (diff * diff) * inv[None, None, :]
+    d2 = (diff * diff) * inv[None, :, :]
     dist = d2.sum(axis=2)  # [N, K]
     pred = dist.argmin(axis=1)
     return -dist, pred
@@ -338,7 +337,7 @@ def classify_class_diag_qda(qry: np.ndarray, stats: ClassStats, eps: float) -> T
     inv = 1.0 / var
     logdet = np.log(var).sum(axis=1)  # [K]
     diff = qry[:, None, :] - stats.mean[None, :, :]
-    d2 = (diff * diff) * inv[None, None, :]
+    d2 = (diff * diff) * inv[None, :, :]
     nll = 0.5 * d2.sum(axis=2) + 0.5 * logdet[None, :]
     pred = nll.argmin(axis=1)
     return -nll, pred
@@ -456,7 +455,7 @@ def dimension_contributions(qry: np.ndarray, stats: ClassStats, pred: np.ndarray
     contrib = (diff * diff) / var_c               # [N, D]
     total = contrib.sum(axis=1, keepdims=True).clip(min=1e-12)
     frac = contrib / total                         # [N, D]
-    sorted_desc, _ = frac.sort(axis=1, descending=True)
+    sorted_desc = -np.sort(-frac, axis=1)
     cum = np.cumsum(sorted_desc, axis=1)
     out = {}
     for k in [1, 5, 10, 50, 100]:
