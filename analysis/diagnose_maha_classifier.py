@@ -748,6 +748,11 @@ def main():
                 method_results[key] = m
 
         all_results[space] = method_results
+        # Save query labels once per (space, seed) so the aggregator can do
+        # exact per-query McNemar. The split is identical across feature spaces
+        # for a given seed, but we save it per space for safety.
+        all_results[space]['_qry_labels'] = qry_labels.tolist()
+        all_results[space]['_qry_indices'] = qry_idx.tolist()
 
         # ── Per-class covariance diagnostics (default eps)
         per_class_cov_diag[space] = covariance_diagnostics(stats_default, K)
