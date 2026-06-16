@@ -971,191 +971,165 @@ def sanity_checks(ep, qry_raw, qry_norm, sp_per_class_np, text_norm_np,
     return checks
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# Episode loop + aggregation (Task 7)
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def run_one_episode(seed, episode_id, args, idx_by_class, oracle_pool, eval_pool,
+                    transform):
+    """Run a single episode end-to-end. Returns (ep, results, qda_diag, checks, elapsed)."""
+    import time
+    t0 = time.time()
+
+    ep = sample_episode(eval_pool, idx_by_class, args.n_way, args.n_shot, args.n_query,
+                        seed=seed, episode_id=episode_id)
+    active = ep['active_global_classes']
+    classnames_active = [BUILTIN_CLASSNAMES[args.dataset][c] for c in active]
+
+    sp_imgs = load_image_batch(ep['support_paths'], transform)
+    qry_imgs = load_image_batch(ep['query_paths'], transform)
+    sp_lbls = torch.tensor(ep['support_labels_local'])
+
+    m, p, ol, oc = build_coop_lora_model(args, classnames_active)
+    finetune_on_support(m, p, sp_imgs, sp_lbls, args.finetune_epoch, ol, oc,
+                        log_every=0)
+
+    sp_raw, sp_norm = extract_image_features(m, p, sp_imgs)
+    qry_raw, qry_norm = extract_image_features(m, p, qry_imgs)
+    orcl_per_class_np = extract_oracle_per_class(active, oracle_pool, idx_by_class,
+                                                  transform, m, p)
+    text_raw, text_norm = extract_text_prototypes(m, p)
+
+    sp_per_class_np = [sp_raw.numpy()[np.array(ep['support_labels_local']) == j]
+                        for j in range(args.n_way)]
+
+    betas = [float(b) for b in args.beta_logdet_values.split(',')]
+    results, qda_diag = eval_all_methods_v2(
+        active, sp_per_class_np, orcl_per_class_np,
+        text_raw.numpy(), text_norm.numpy(),
+        qry_raw, qry_norm, np.array(ep['query_labels_local']),
+        betas, eps=1e-4)
+
+    checks = sanity_checks(ep, qry_raw, qry_norm, sp_per_class_np, text_norm.numpy(),
+                           results)
+
+    del m
+    torch.cuda.empty_cache()
+
+    elapsed = time.time() - t0
+    return ep, results, qda_diag, checks, elapsed
+
+
+def run_seed(seed, args, idx_by_class, oracle_pool, eval_pool, transform,
+             n_episodes, log_every=10):
+    """Run n_episodes for a single seed. Returns list of (ep, results, qda_diag, checks, elapsed)."""
+    out = []
+    for ep_id in range(n_episodes):
+        ep, results, qda_diag, checks, elapsed = run_one_episode(
+            seed, ep_id, args, idx_by_class, oracle_pool, eval_pool, transform)
+        out.append((ep, results, qda_diag, checks, elapsed))
+        if (ep_id + 1) % log_every == 0 or ep_id == 0:
+            text_acc = results['coop_lora_text_cosine']['acc']
+            orcl_acc = results['oracle_diag_maha']['acc']
+            img_acc = results['image_mean_cosine']['acc']
+            n_pass = sum(checks.values())
+            print(f'  [seed {seed}] ep {ep_id+1}/{n_episodes}  '
+                  f'text={text_acc*100:.2f}%  img={img_acc*100:.2f}%  '
+                  f'oracle_maha={orcl_acc*100:.2f}%  '
+                  f'sanity={n_pass}/9  t={elapsed:.1f}s', flush=True)
+    return out
+
+
+def aggregate_seed_results(seed_out):
+    """Aggregate per-episode results into per-method accuracy stats."""
+    if not seed_out:
+        return {}
+    method_names = list(seed_out[0][1].keys())
+    agg = {m: [] for m in method_names}
+    for ep, results, qda_diag, checks, elapsed in seed_out:
+        for m, r in results.items():
+            agg[m].append(r['acc'])
+    out = {}
+    for m, accs in agg.items():
+        accs_arr = np.array(accs)
+        n = len(accs_arr)
+        mean = float(accs_arr.mean())
+        std = float(accs_arr.std(ddof=1)) if n > 1 else 0.0
+        ci95 = (mean - 1.96 * std / max(1, np.sqrt(n)),
+                mean + 1.96 * std / max(1, np.sqrt(n)))
+        out[m] = {
+            'accs': accs,
+            'mean': mean,
+            'std': std,
+            'ci95': ci95,
+            'n_episodes': n,
+        }
+    return out
+
+
+def run_all(args):
+    """Main entry: run all seeds x all episodes. Returns aggregated results."""
+    import time
+    t_start = time.time()
+    os.makedirs(args.output_dir, exist_ok=True)
+    seeds = [int(s) for s in args.seeds.split(',')]
+    n_episodes = args.n_episodes if not args.smoke else 5
+
+    print(f'\n  [run_all] dataset={args.dataset}  seeds={seeds}  '
+          f'n_episodes={n_episodes}  finetune_epoch={args.finetune_epoch}')
+
+    meta = load_novel_meta(args.dataset, args.data_path)
+    idx_by_c = build_index_by_class(meta)
+    oracle_pool, eval_pool = split_pool_per_class(idx_by_c, args.oracle_pool_ratio,
+                                                    seed=seeds[0])
+    transform = get_image_transform(args.image_size)
+
+    all_seed_results = {}
+    for seed in seeds:
+        print(f'\n  ===== seed {seed} =====', flush=True)
+        seed_out = run_seed(seed, args, idx_by_c, oracle_pool, eval_pool, transform,
+                            n_episodes, log_every=max(1, n_episodes // 20))
+        all_seed_results[seed] = seed_out
+
+    elapsed_total = time.time() - t_start
+    print(f'\n  [run_all] total time: {elapsed_total/60:.1f} min')
+
+    return all_seed_results, elapsed_total
+
+
 if __name__ == '__main__':
     args = parse_args()
     seeds = [int(s) for s in args.seeds.split(',')]
     start_banner(args, seeds)
-    meta = load_novel_meta(args.dataset, args.data_path)
-    print(f'  loaded novel split: {len(meta["image_names"])} images')
-    idx_by_c = build_index_by_class(meta)
-    print(f'  classes: {sorted(idx_by_c.keys())}  counts: {[(c, len(v)) for c, v in sorted(idx_by_c.items())]}')
-    oracle_pool, eval_pool = split_pool_per_class(idx_by_c, args.oracle_pool_ratio, seed=1)
-    n_oracle = sum(len(v) for v in oracle_pool.values())
-    n_eval = sum(len(v) for v in eval_pool.values())
-    print(f'  oracle / eval sizes: {n_oracle} / {n_eval}')
-    assert verify_pool_disjoint(oracle_pool, eval_pool, idx_by_c, n_check_classes=7, seed=1)
-    print('  sanity 6: oracle/eval disjoint: PASS')
-    ep = sample_episode(eval_pool, idx_by_c, args.n_way, args.n_shot, args.n_query,
-                        seed=1, episode_id=0)
-    print(f'  ep 0: active={ep["active_global_classes"]}  sp={len(ep["support_paths"])}  qry={len(ep["query_paths"])}')
-    print(f'  sp_local range: {min(ep["support_labels_local"])}..{max(ep["support_labels_local"])}')
-    print(f'  qry_local range: {min(ep["query_labels_local"])}..{max(ep["query_labels_local"])}')
-    # Task 3 self-check: build model + apply LoRA + verify forward
-    print('-' * 40)
-    print('Task 3 dryrun: build CoOp model + apply LoRA (CPU, text-only)')
-    active = ep['active_global_classes']
-    classnames_active = [BUILTIN_CLASSNAMES[args.dataset][c] for c in active]
-    print(f'  active classnames (in order): {classnames_active}')
-    clip_model = load_clip_to_cpu(args.backbone)
-    print(f'  clip_model loaded: {type(clip_model).__name__}')
-    # Apply LoRA (BEFORE building CustomCLIP, so attn is wrapped)
-    from loralib.utils import apply_lora
-    lora_args = _LoraArgsProxy(args)
-    list_lora_layers = apply_lora(lora_args, clip_model)
-    print(f'  apply_lora: {len(list_lora_layers)} LoRA layers injected')
-    # LoRA: cast q/k/v/proj weights AND biases AND LoRA A/B matrices to fp16
-    # to match existing attn weights. The LoRA A/B are init as fp32 (nn.Linear
-    # default), and merge_lora_param() adds B@A * scaling (fp32) to weight (fp16).
-    # This must be done BEFORE any forward, since weight dtype is captured at
-    # init time. (MEMORY #62: use .data.half() not .type())
-    for layer in list_lora_layers:
-        for proj in (layer.q_proj, layer.k_proj, layer.v_proj, layer.proj):
-            proj.weight.data = proj.weight.data.half()
-            if proj.bias is not None:
-                proj.bias.data = proj.bias.data.half()
-        # Cast LoRA A/B matrices to fp16
-        for attr in ('w_lora_A', 'w_lora_B', 'q_lora_A', 'q_lora_B',
-                     'k_lora_A', 'k_lora_B', 'v_lora_A', 'v_lora_B',
-                     'o_lora_A', 'o_lora_B'):
-            if hasattr(layer, attr):
-                p = getattr(layer, attr)
-                if p is not None:
-                    p.data = p.data.half()
-    # Verify cast took effect
-    print(f'  q_proj[0].weight.dtype after cast: {list_lora_layers[0].q_proj.weight.dtype}')
-    if hasattr(list_lora_layers[0], 'w_lora_A'):
-        print(f'  w_lora_A.dtype after cast: {list_lora_layers[0].w_lora_A.dtype}')
-    model = CustomCLIP(args, classnames_active, clip_model)
-    print(f'  CustomCLIP built: prompt_learner.ctx={tuple(model.prompt_learner.ctx.shape)}')
-    print(f'  tokenized_prompts shape: {tuple(model.prompt_learner.tokenized_prompts.shape)}')
-    print(f'  n_shot: {model.n_shot}')
-    # Build params + populate visual keys
-    params = _Params()
-    _populate_visual_params(params, clip_model)
-    print(f'  params.aux_container keys (visual): {[k for k in params.aux_container.keys()]}')
-    # Verify forward path on text branch
-    if torch.cuda.is_available():
-        model = model.cuda()
-        params_local = _Params()
-        _populate_visual_params(params_local, clip_model)
-        with torch.no_grad():
-            prompts = model.prompt_learner()
-            text_features = model.text_encoder(prompts, model.prompt_learner.tokenized_prompts, params_local)
-        print(f'  text_features shape: {tuple(text_features.shape)}  norm: {text_features.norm(dim=-1).mean().item():.4f}')
-        # Also test image forward
-        with torch.no_grad():
-            zero_img = torch.zeros(1, 3, 224, 224).cuda()
-            logits, img_feat, txt_feat = model(zero_img, params_local)
-        print(f'  image forward (zeros): logits {tuple(logits.shape)}, img_feat {tuple(img_feat.shape)}, txt_feat {tuple(txt_feat.shape)}')
-        print(f'  img_feat norm: {img_feat.norm(dim=-1).item():.4f}, txt_feat norm: {txt_feat.norm(dim=-1).mean().item():.4f}')
 
-        # Task 4 self-check: build model + finetune for 5 epochs on dummy support
-        print('-' * 40)
-        print('Task 4 dryrun: build model + 5-epoch finetune on dummy support (5x5 = 25 imgs)')
-        from PIL import Image
-        import numpy as np
-        # Load 25 real images for 5-way 5-shot (5 per active class)
-        active = ep['active_global_classes']
-        sp_paths = ep['support_paths']
+    # Dispatch
+    if args.quick_text_baseline:
+        # Step 1 of spec §十三: 1 seed x 50 episodes, text-cosine only
+        print(f'\n  [quick_text_baseline] 1 seed x {args.n_episodes} episodes, text-cosine only')
+        meta = load_novel_meta(args.dataset, args.data_path)
+        idx_by_c = build_index_by_class(meta)
+        oracle_pool, eval_pool = split_pool_per_class(idx_by_c, args.oracle_pool_ratio,
+                                                       seed=seeds[0])
         transform = get_image_transform(args.image_size)
-        sp_imgs = []
-        for p in sp_paths:
-            sp_imgs.append(transform(Image.open(p).convert('RGB')))
-        sp_imgs = torch.stack(sp_imgs).cuda()  # [25, 3, 224, 224]
-        sp_labels = torch.tensor(ep['support_labels_local']).cuda()  # [25]
-        # Build fresh model (mimics per-episode finetune)
-        classnames_active = [BUILTIN_CLASSNAMES[args.dataset][c] for c in active]
-        model2, params2, opt_l, opt_c = build_coop_lora_model(args, classnames_active)
-        n_tr, n_tot = freeze_visual_for_finetune(model2)
-        print(f'    trainable / total: {n_tr} / {n_tot}  ({n_tr/n_tot*100:.3f}%)')
-        loss = finetune_on_support(model2, params2, sp_imgs, sp_labels, 5, opt_l, opt_c,
-                                   log_every=1)
-        print(f'    final loss after 5-epoch finetune: {loss:.4f}')
-        # Verify eval forward still works
-        with torch.no_grad():
-            logits, img_feat, txt_feat = model2(sp_imgs[:1], params2)
-        print(f'    eval logits: {tuple(logits.shape)}, acc on support: '
-              f'{(logits.argmax(-1) == sp_labels[:1]).float().item():.0f}')
-        print('[OK] Task 4 dryrun complete')
-
-        # Task 5 self-check: 3-episode text-cosine baseline
-        print('-' * 40)
-        print('Task 5 dryrun: 3-episode text-cosine baseline (target: ~51% on ISIC)')
-        n_test_eps = 3
+        n_eps = args.n_episodes if not args.smoke else 5
         accs = []
-        for ep_id in range(n_test_eps):
-            ep = sample_episode(eval_pool, idx_by_c, args.n_way, args.n_shot, args.n_query,
-                                seed=1, episode_id=ep_id)
-            classnames_active = [BUILTIN_CLASSNAMES[args.dataset][c] for c in ep['active_global_classes']]
-            sp_imgs = load_image_batch(ep['support_paths'], transform)
-            qry_imgs = load_image_batch(ep['query_paths'], transform)
-            sp_lbls = torch.tensor(ep['support_labels_local'])
-            # Per-episode: build fresh model, finetune, extract, eval
-            m, p, ol, oc = build_coop_lora_model(args, classnames_active)
-            finetune_on_support(m, p, sp_imgs, sp_lbls, args.finetune_epoch, ol, oc,
-                                log_every=0)
-            qry_raw, qry_norm = extract_image_features(m, p, qry_imgs)
-            preds, _ = text_cosine_eval(m, p, qry_norm, ep['active_global_classes'],
-                                        BUILTIN_CLASSNAMES[args.dataset])
-            qry_lbls = torch.tensor(ep['query_labels_local'])
-            acc = (preds == qry_lbls).float().mean().item()
-            accs.append(acc)
-            print(f'    ep {ep_id}: acc={acc*100:.2f}%  active={ep["active_global_classes"]}')
-        mean_acc = np.mean(accs) * 100
-        print(f'  mean acc over {n_test_eps} eps: {mean_acc:.2f}%  (target ~51%, tolerance ±2pp)')
-        print('[OK] Task 5 dryrun complete')
-
-        # Task 6 self-check: 1 episode full 11-method eval
-        print('-' * 40)
-        print('Task 6 dryrun: 1 episode full 11-method eval + 9 sanity checks')
-        ep = sample_episode(eval_pool, idx_by_c, args.n_way, args.n_shot, args.n_query,
-                            seed=1, episode_id=0)
-        classnames_active = [BUILTIN_CLASSNAMES[args.dataset][c] for c in ep['active_global_classes']]
-        sp_imgs = load_image_batch(ep['support_paths'], transform)
-        qry_imgs = load_image_batch(ep['query_paths'], transform)
-        sp_lbls = torch.tensor(ep['support_labels_local'])
-        m, p, ol, oc = build_coop_lora_model(args, classnames_active)
-        finetune_on_support(m, p, sp_imgs, sp_lbls, args.finetune_epoch, ol, oc,
-                            log_every=0)
-        # Per-class support features
-        sp_raw, sp_norm = extract_image_features(m, p, sp_imgs)
-        sp_per_class_np = [sp_raw.numpy()[np.array(ep['support_labels_local']) == j]
-                            for j in range(args.n_way)]
-        # Per-class oracle features
-        orcl_per_class_np = extract_oracle_per_class(ep['active_global_classes'],
-                                                     oracle_pool, idx_by_c, transform,
-                                                     m, p)
-        for j, arr in enumerate(orcl_per_class_np):
-            print(f'    oracle class {ep["active_global_classes"][j]}: {arr.shape[0]} images')
-        # Query features
-        qry_raw, qry_norm = extract_image_features(m, p, qry_imgs)
-        # Text prototypes
-        text_raw, text_norm = extract_text_prototypes(m, p)
-        text_raw_np = text_raw.numpy()
-        text_norm_np = text_norm.numpy()
-        # Parse beta_logdet values
-        betas = [float(b) for b in args.beta_logdet_values.split(',')]
-        # Run 11 methods
-        results, qda_diag = eval_all_methods_v2(
-            ep['active_global_classes'], sp_per_class_np, orcl_per_class_np,
-            text_raw_np, text_norm_np,
-            qry_raw, qry_norm, np.array(ep['query_labels_local']),
-            betas, eps=1e-4)
-        print(f'    methods: {sorted(results.keys())}')
-        print(f'    {len(results)} method results computed')
-        for name, r in sorted(results.items()):
-            print(f'    {name:35s} acc={r["acc"]*100:6.2f}%  pred_hist={np.bincount(r["preds"], minlength=args.n_way).tolist()}')
-        # Sanity checks
-        checks = sanity_checks(ep, qry_raw, qry_norm, sp_per_class_np, text_norm_np,
-                               results)
-        for k, v in checks.items():
-            mark = 'PASS' if v else 'FAIL'
-            print(f'    {mark}: {k}')
-        # QDA diagnostics
-        for beta_name, d in qda_diag.items():
-            print(f'    {beta_name}: data_mean={d["data_term_mean"]:.2f} logdet_mean={d["logdet_term_mean"]:.2f} '
-                  f'ratio={d["data_vs_logdet_ratio"]:.2f} collapse={d["collapse"]}')
-        print('[OK] Task 6 dryrun complete')
+        for ep_id in range(n_eps):
+            ep, results, qda_diag, checks, elapsed = run_one_episode(
+                seeds[0], ep_id, args, idx_by_c, oracle_pool, eval_pool, transform)
+            accs.append(results['coop_lora_text_cosine']['acc'])
+            if (ep_id + 1) % max(1, n_eps // 10) == 0 or ep_id == 0:
+                print(f'    ep {ep_id+1}/{n_eps}  text={accs[-1]*100:.2f}%  t={elapsed:.1f}s')
+        mean = np.mean(accs) * 100
+        std = np.std(accs, ddof=1) * 100 if len(accs) > 1 else 0.0
+        print(f'\n  Final: {args.dataset[:4]} {n_eps} Test Acc = {mean:.2f}% +- {std:.2f}%')
+        print(f'  (target ~50.99% from coop_lora_trainer.py, tolerance ±2pp)')
+        if abs(mean - 50.99) <= 2.0:
+            print('  [OK] baseline reproduction within tolerance')
+        else:
+            print(f'  [WARN] baseline reproduction OFF by {mean - 50.99:.2f}pp — investigate')
     else:
-        print('  [skip] no CUDA available')
-    print('[OK] Task 3 dryrun complete')
+        # Full run path
+        all_seed_results, elapsed_total = run_all(args)
+        # Save + report will be added in Task 8/9
+        print(f'\n  [done] all seeds complete. See Task 8 for save / report.')
