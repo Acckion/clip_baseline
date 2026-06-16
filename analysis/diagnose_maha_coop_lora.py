@@ -175,6 +175,83 @@ def build_index_by_class(meta):
     return out
 
 
+def split_pool_per_class(idx_by_class, oracle_ratio, seed):
+    """Per (seed, class), split global index list into oracle / eval pools.
+
+    Returns:
+      oracle_pool: dict[c -> list[local_idx]] — local positions within this class
+      eval_pool:   dict[c -> list[local_idx]]
+    """
+    rng = np.random.RandomState(seed * 1000 + 7)
+    oracle_pool, eval_pool = {}, {}
+    for c, items in sorted(idx_by_class.items()):
+        idxs = np.arange(len(items))
+        rng.shuffle(idxs)
+        cut = int(round(oracle_ratio * len(items)))
+        oracle_local = sorted(idxs[:cut].tolist())
+        eval_local = sorted(idxs[cut:].tolist())
+        oracle_pool[c] = oracle_local
+        eval_pool[c] = eval_local
+    return oracle_pool, eval_pool
+
+
+def sample_episode(eval_pool, idx_by_class, n_way, n_shot, n_query,
+                   seed, episode_id):
+    """Sample one 5-way 5-shot episode from eval pool.
+
+    Returns dict with:
+      active_global_classes: list[int] of length n_way
+      support_paths, query_paths: list[str]
+      support_labels_local, query_labels_local: list[int] in [0, n_way-1]
+      support_labels_global, query_labels_global: list[int] in active_global_classes
+    """
+    rng = np.random.RandomState(seed * 100000 + episode_id * 31 + 11)
+    available_classes = sorted(eval_pool.keys())
+    assert n_way <= len(available_classes), \
+        f'need {n_way} classes, only {len(available_classes)} available'
+    chosen = sorted(rng.choice(available_classes, size=n_way, replace=False).tolist())
+    sp_paths, qry_paths = [], []
+    sp_local, qry_local = [], []
+    sp_global, qry_global = [], []
+    for j, c in enumerate(chosen):
+        candidates = eval_pool[c]
+        assert len(candidates) >= n_shot + n_query, \
+            f'class {c} eval pool has {len(candidates)} samples, need {n_shot + n_query}'
+        picked = rng.choice(candidates, size=n_shot + n_query, replace=False)
+        sp = picked[:n_shot]
+        qry = picked[n_shot:]
+        for li in sp:
+            _, path, _ = idx_by_class[c][li]
+            sp_paths.append(path)
+            sp_local.append(j)
+            sp_global.append(c)
+        for li in qry:
+            _, path, _ = idx_by_class[c][li]
+            qry_paths.append(path)
+            qry_local.append(j)
+            qry_global.append(c)
+    return {
+        'active_global_classes': chosen,
+        'support_paths': sp_paths,
+        'query_paths': qry_paths,
+        'support_labels_local': sp_local,
+        'query_labels_local': qry_local,
+        'support_labels_global': sp_global,
+        'query_labels_global': qry_global,
+    }
+
+
+def verify_pool_disjoint(oracle_pool, eval_pool, idx_by_class, n_check_classes=3, seed=0):
+    rng = np.random.RandomState(seed)
+    classes = sorted(idx_by_class.keys())[:n_check_classes]
+    for c in classes:
+        oracle_set = set(oracle_pool[c])
+        eval_set = set(eval_pool[c])
+        assert oracle_set.isdisjoint(eval_set), \
+            f'class {c}: oracle/eval pools overlap by {len(oracle_set & eval_set)} indices'
+    return True
+
+
 if __name__ == '__main__':
     args = parse_args()
     seeds = [int(s) for s in args.seeds.split(',')]
@@ -183,4 +260,15 @@ if __name__ == '__main__':
     print(f'  loaded novel split: {len(meta["image_names"])} images')
     idx_by_c = build_index_by_class(meta)
     print(f'  classes: {sorted(idx_by_c.keys())}  counts: {[(c, len(v)) for c, v in sorted(idx_by_c.items())]}')
-    print('[OK] Task 1 dryrun complete')
+    oracle_pool, eval_pool = split_pool_per_class(idx_by_c, args.oracle_pool_ratio, seed=1)
+    n_oracle = sum(len(v) for v in oracle_pool.values())
+    n_eval = sum(len(v) for v in eval_pool.values())
+    print(f'  oracle / eval sizes: {n_oracle} / {n_eval}')
+    assert verify_pool_disjoint(oracle_pool, eval_pool, idx_by_c, n_check_classes=7, seed=1)
+    print('  sanity 6: oracle/eval disjoint: PASS')
+    ep = sample_episode(eval_pool, idx_by_c, args.n_way, args.n_shot, args.n_query,
+                        seed=1, episode_id=0)
+    print(f'  ep 0: active={ep["active_global_classes"]}  sp={len(ep["support_paths"])}  qry={len(ep["query_paths"])}')
+    print(f'  sp_local range: {min(ep["support_labels_local"])}..{max(ep["support_labels_local"])}')
+    print(f'  qry_local range: {min(ep["query_labels_local"])}..{max(ep["query_labels_local"])}')
+    print('[OK] Task 2 dryrun complete')
