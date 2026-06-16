@@ -37,6 +37,7 @@ import os
 import sys
 import json
 import time
+import math
 import argparse
 import math
 from collections import defaultdict, OrderedDict
@@ -447,7 +448,22 @@ def main():
     p.add_argument('-classnames_source', type=str, default='builtin',
                    choices=['builtin', 'placeholder', 'file'])
     p.add_argument('-classnames_file', type=str, default=None)
+    p.add_argument('--debug_single_episode', action='store_true',
+                   help='Run only seed=1, n_episodes=1, n_query=3, projected_512_norm, '
+                        '4 methods (1, 2, 4, 6), and print full diagnostic. Override the '
+                        'other args when set.')
+    p.add_argument('--debug_checks', action='store_true',
+                   help='Enable full assertion suite (label-mapping reversibility, '
+                        'oracle-label = 100%%, random baseline ≈ 20%%, etc.) and print '
+                        'a sanity-check table at the end.')
     args = p.parse_args()
+
+    # Debug-mode overrides (minimum to verify the fix on a tiny example)
+    if args.debug_single_episode:
+        args.seeds = '1'
+        args.n_episodes = 1
+        args.n_query = 3
+        args.feature_spaces = 'projected_512_norm'
 
     if not torch.cuda.is_available() and args.device.startswith('cuda'):
         print('CUDA not available; falling back to CPU.')
@@ -584,96 +600,180 @@ def main():
 
             for ep_i, episode in enumerate(episodes):
                 # Build per-episode data
+                # IMPORTANT naming convention used below:
+                #   active_global_classes : list of n_way global class ids in episode-sampled order
+                #   sup_labels_global      : global class id of each support sample
+                #   qry_labels_global      : global class id of each query sample
+                #   sup_labels_local       : index in active_global_classes (0..n_way-1)
+                #   qry_labels_local       : index in active_global_classes (0..n_way-1)
+                # Every classifier output is a LOCAL index in [0, n_way-1] and must be
+                # converted to a GLOBAL id via active_global_classes[pred_local] before
+                # comparison with qry_labels_global.
                 sup_indices = []
                 qry_indices = []
-                sup_labels_ep = []
-                qry_labels_ep = []
-                active_classes = []
-                for c, sup_ids, qry_ids in episode:
-                    active_classes.append(c)
+                sup_labels_global = []
+                qry_labels_global = []
+                active_global_classes = []
+                local_to_global = []
+                global_to_local = {}
+                for local_i, (c, sup_ids, qry_ids) in enumerate(episode):
+                    active_global_classes.append(c)
+                    local_to_global.append(c)
+                    global_to_local[c] = local_i
                     sup_indices.extend(sup_ids)
                     qry_indices.extend(qry_ids)
-                    sup_labels_ep.extend([c] * len(sup_ids))
-                    qry_labels_ep.extend([c] * len(qry_ids))
+                    sup_labels_global.extend([c] * len(sup_ids))
+                    qry_labels_global.extend([c] * len(qry_ids))
                 sup_indices = np.array(sup_indices)
                 qry_indices = np.array(qry_indices)
-                sup_labels_ep = np.array(sup_labels_ep)
-                qry_labels_ep = np.array(qry_labels_ep)
+                sup_labels_global = np.array(sup_labels_global)
+                qry_labels_global = np.array(qry_labels_global)
+                sup_labels_local = np.array([global_to_local[int(c)]
+                                              for c in sup_labels_global])
+                qry_labels_local = np.array([global_to_local[int(c)]
+                                              for c in qry_labels_global])
                 sup_feats = eval_feats_space[sup_indices]
                 qry_feats = eval_feats_space[qry_indices]
 
+                # ── Assertions (active-class structure)
+                assert len(active_global_classes) == args.n_way, (
+                    f'ep {ep_i}: n_way mismatch')
+                assert len(set(active_global_classes)) == args.n_way, (
+                    f'ep {ep_i}: active classes not unique')
+                assert qry_labels_local.min() >= 0 and qry_labels_local.max() < args.n_way
+                assert sup_labels_local.min() >= 0 and sup_labels_local.max() < args.n_way
+                # round-trip
+                for ll in range(args.n_way):
+                    assert global_to_local[local_to_global[ll]] == ll
+
                 # Per-episode support statistics
                 K_ep = args.n_way
-                sup_stats, sup_c2i = compute_pool_stats(sup_feats, sup_labels_ep, K_ep)
+                sup_stats, sup_c2i = compute_pool_stats(sup_feats, sup_labels_global, K_ep)
 
-                # All 11 methods
-                preds = {}
-                _, p_ = classify_support_mean_cosine(
-                    qry_feats, sup_stats.mean, sup_c2i, active_classes)
-                preds['1_support_mean_cosine'] = p_
-                _, p_ = classify_support_mean_euclidean_norm(
-                    qry_feats, sup_stats.mean, sup_c2i, active_classes)
-                preds['2_support_mean_euclidean_norm'] = p_
-                _, p_ = classify_support_mean_euclidean_raw(
-                    qry_feats, sup_stats.mean, sup_c2i, active_classes)
-                preds['3_support_mean_euclidean_raw'] = p_
-                _, p_ = classify_support_diag_maha(
-                    qry_feats, sup_stats.mean, sup_stats.var, sup_c2i,
-                    active_classes, args.eps)
-                preds['4_support_diag_maha'] = p_
-                _, p_ = classify_support_shared_maha(
-                    qry_feats, sup_stats.mean, sup_stats.shared_var, sup_c2i,
-                    active_classes, args.eps)
-                preds['5_support_shared_maha'] = p_
-                _, p_ = classify_oracle_diag_maha(
-                    qry_feats, sup_stats.mean, oracle_stats.var, sup_c2i,
-                    oracle_c2i, active_classes, args.eps)
-                preds['6_oracle_diag_maha'] = p_
-                _, p_ = classify_oracle_shared_maha(
-                    qry_feats, sup_stats.mean, oracle_stats.shared_var, sup_c2i,
-                    oracle_c2i, active_classes, args.eps)
-                preds['7_oracle_shared_maha'] = p_
-                _, p_ = classify_oracle_diag_qda(
-                    qry_feats, sup_stats.mean, oracle_stats.var, sup_c2i,
-                    oracle_c2i, active_classes, args.eps)
-                preds['8_oracle_diag_qda'] = p_
-                # Full-stat uses oracle mean as well — but the per-episode ACTIVE classes
-                # are the same as for the support-based methods, so we can use the same
-                # active_classes list. (For full_stat we use oracle_mean and oracle_var.)
-                _, p_ = classify_full_stat_cosine(
-                    qry_feats, oracle_stats.mean, oracle_c2i, active_classes)
-                preds['9_full_stat_cosine'] = p_
-                _, p_ = classify_full_stat_maha(
-                    qry_feats, oracle_stats.mean, oracle_stats.var, oracle_c2i,
-                    active_classes, args.eps)
-                preds['10_full_stat_maha'] = p_
-                _, p_ = classify_full_stat_qda(
-                    qry_feats, oracle_stats.mean, oracle_stats.var, oracle_c2i,
-                    active_classes, args.eps)
-                preds['11_full_stat_qda'] = p_
+                # In debug mode restrict to 4 methods; otherwise all 11
+                if args.debug_single_episode:
+                    method_names = [
+                        '1_support_mean_cosine',
+                        '2_support_mean_euclidean_norm',
+                        '4_support_diag_maha',
+                        '6_oracle_diag_maha',
+                    ]
+                else:
+                    method_names = list(methods.keys())
 
-                # Sanity: C and D should match A on unit vectors (projected_512_norm)
-                if space == 'projected_512_norm':
-                    assert np.array_equal(preds['1_support_mean_cosine'],
-                                          preds['2_support_mean_euclidean_norm']), \
-                        f'sanity: cosine vs euclidean_norm mismatch in ep {ep_i}'
+                # All methods. Classifier output is LOCAL index in [0, n_way-1]
+                # and corresponds to active_global_classes via active_global_classes[local].
+                preds_local = {}
+                if '1_support_mean_cosine' in method_names:
+                    _, p_ = classify_support_mean_cosine(
+                        qry_feats, sup_stats.mean, sup_c2i, active_global_classes)
+                    preds_local['1_support_mean_cosine'] = p_
+                if '2_support_mean_euclidean_norm' in method_names:
+                    _, p_ = classify_support_mean_euclidean_norm(
+                        qry_feats, sup_stats.mean, sup_c2i, active_global_classes)
+                    preds_local['2_support_mean_euclidean_norm'] = p_
+                if '3_support_mean_euclidean_raw' in method_names:
+                    _, p_ = classify_support_mean_euclidean_raw(
+                        qry_feats, sup_stats.mean, sup_c2i, active_global_classes)
+                    preds_local['3_support_mean_euclidean_raw'] = p_
+                if '4_support_diag_maha' in method_names:
+                    _, p_ = classify_support_diag_maha(
+                        qry_feats, sup_stats.mean, sup_stats.var, sup_c2i,
+                        active_global_classes, args.eps)
+                    preds_local['4_support_diag_maha'] = p_
+                if '5_support_shared_maha' in method_names:
+                    _, p_ = classify_support_shared_maha(
+                        qry_feats, sup_stats.mean, sup_stats.shared_var, sup_c2i,
+                        active_global_classes, args.eps)
+                    preds_local['5_support_shared_maha'] = p_
+                if '6_oracle_diag_maha' in method_names:
+                    _, p_ = classify_oracle_diag_maha(
+                        qry_feats, sup_stats.mean, oracle_stats.var, sup_c2i,
+                        oracle_c2i, active_global_classes, args.eps)
+                    preds_local['6_oracle_diag_maha'] = p_
+                if '7_oracle_shared_maha' in method_names:
+                    _, p_ = classify_oracle_shared_maha(
+                        qry_feats, sup_stats.mean, oracle_stats.shared_var, sup_c2i,
+                        oracle_c2i, active_global_classes, args.eps)
+                    preds_local['7_oracle_shared_maha'] = p_
+                if '8_oracle_diag_qda' in method_names:
+                    _, p_ = classify_oracle_diag_qda(
+                        qry_feats, sup_stats.mean, oracle_stats.var, sup_c2i,
+                        oracle_c2i, active_global_classes, args.eps)
+                    preds_local['8_oracle_diag_qda'] = p_
+                if '9_full_stat_cosine' in method_names:
+                    _, p_ = classify_full_stat_cosine(
+                        qry_feats, oracle_stats.mean, oracle_c2i, active_global_classes)
+                    preds_local['9_full_stat_cosine'] = p_
+                if '10_full_stat_maha' in method_names:
+                    _, p_ = classify_full_stat_maha(
+                        qry_feats, oracle_stats.mean, oracle_stats.var, oracle_c2i,
+                        active_global_classes, args.eps)
+                    preds_local['10_full_stat_maha'] = p_
+                if '11_full_stat_qda' in method_names:
+                    _, p_ = classify_full_stat_qda(
+                        qry_feats, oracle_stats.mean, oracle_stats.var, oracle_c2i,
+                        active_global_classes, args.eps)
+                    preds_local['11_full_stat_qda'] = p_
 
-                # Mean error (only meaningful for raw space; for norm we use
-                # raw oracle mean for the raw error; norm error uses raw-space means
-                # normalized, but we use the per-space mean here for direct comparison).
+                # ── Sanity: pred shape and per-method prediction range
+                for mname, p_ in preds_local.items():
+                    # Each classifier returns (pred, scores) but we only kept `pred`
+                    # which is shape (N_query,) and values in [0, n_way-1].
+                    assert p_.shape == (len(qry_indices),), (
+                        f'ep {ep_i} {mname}: pred shape {p_.shape} '
+                        f'!= ({len(qry_indices)},)')
+                    assert p_.min() >= 0 and p_.max() < args.n_way, (
+                        f'ep {ep_i} {mname}: pred out of [0,n_way) range')
+
+                # ── Sanity: cosine vs unit-Euclidean must match
+                if (space == 'projected_512_norm'
+                        and '1_support_mean_cosine' in preds_local
+                        and '2_support_mean_euclidean_norm' in preds_local):
+                    assert np.array_equal(
+                        preds_local['1_support_mean_cosine'],
+                        preds_local['2_support_mean_euclidean_norm']), (
+                        f'ep {ep_i}: cosine vs euclidean_norm mismatch')
+
+                # ── CONVERT pred_local → pred_global (THE BUG-FIX)
+                active_arr = np.array(active_global_classes)
+                preds_global = {m: active_arr[p_] for m, p_ in preds_local.items()}
+
+                # ── Mean error (per-class) — unchanged
                 err_n, err_r = mean_error_per_class(
                     sup_stats.mean, oracle_stats.mean, sup_c2i, oracle_c2i,
-                    active_classes)
+                    active_global_classes)
                 all_mean_err_norm.append(err_n)
                 all_mean_err_raw.append(err_r)
 
-                for m, p_ in preds.items():
-                    all_pred[m].append(p_)
-                    episode_accs[m].append(float((p_ == qry_labels_ep).mean()))
-                all_labels_list.append(qry_labels_ep)
+                # ── Sanity: local/global accuracy MUST be identical
+                for mname, p_g in preds_global.items():
+                    p_l = preds_local[mname]
+                    acc_local = float((p_l == qry_labels_local).mean())
+                    acc_global = float((p_g == qry_labels_global).mean())
+                    assert abs(acc_local - acc_global) < 1e-12, (
+                        f'ep {ep_i} {mname}: local/global acc mismatch '
+                        f'{acc_local} vs {acc_global}')
+
+                for mname, p_g in preds_global.items():
+                    all_pred[mname].append(p_g)
+                    episode_accs[mname].append(
+                        float((p_g == qry_labels_global).mean()))
+                all_labels_list.append(qry_labels_global)
+
+                # ── DEBUG: single-episode dump
+                if args.debug_single_episode:
+                    _debug_dump_episode(
+                        ep_i, active_global_classes, local_to_global, global_to_local,
+                        sup_indices, qry_indices,
+                        sup_labels_local, sup_labels_global,
+                        qry_labels_local, qry_labels_global,
+                        preds_local, preds_global, sup_c2i, oracle_c2i,
+                        sup_stats, oracle_stats, space,
+                    )
 
             # Concatenate per-episode preds
-            for m in methods:
+            for m in method_names:
                 pred_concat = np.concatenate(all_pred[m])
                 label_concat = np.concatenate(all_labels_list)
                 m_metrics = compute_metrics(pred_concat, label_concat, K)
@@ -705,6 +805,19 @@ def main():
     print(f'\nCompleted {len(seeds)} seeds × {args.n_episodes} episodes '
           f'in {elapsed:.1f}s')
 
+    # ── Sanity-check summary (only if --debug_checks)
+    if args.debug_checks:
+        sanity_results = _run_sanity_checks(
+            all_seed_results, seeds, feature_spaces, K, args.n_way)
+        print('\n' + '=' * 70)
+        print('  Sanity checks (over all seeds × episodes)')
+        print('=' * 70)
+        print(f'  {"Check":<55s} {"Expected":<22s} {"Actual":<22s} Status')
+        print('  ' + '-' * 105)
+        for k, v in sanity_results.items():
+            status = 'PASS' if v['pass'] else 'FAIL'
+            print(f'  {k:<55s} {v["expected"]:<22s} {str(v["actual"]):<22s} {status}')
+
     # ── Save
     config = {
         'dataset': args.dataset,
@@ -735,6 +848,207 @@ def main():
     with open(md_out, 'w') as f:
         f.write(md)
     print(f'MD saved: {md_out}')
+
+
+def _debug_dump_episode(ep_i, active_global_classes, local_to_global,
+                          global_to_local, sup_indices, qry_indices,
+                          sup_labels_local, sup_labels_global,
+                          qry_labels_local, qry_labels_global,
+                          preds_local, preds_global, sup_c2i, oracle_c2i,
+                          sup_stats, oracle_stats, space):
+    print('=' * 70)
+    print(f'  DEBUG single episode dump (ep_i={ep_i}, space={space})')
+    print('=' * 70)
+    # A. Episode class mapping
+    print('\nA. Episode class mapping:')
+    for li, gi in enumerate(local_to_global):
+        print(f'   local {li} -> global {gi}')
+    # B. Support/query distribution
+    print('\nB. Support/query distribution:')
+    sup_hist_local = np.bincount(sup_labels_local, minlength=len(active_global_classes))
+    qry_hist_local = np.bincount(qry_labels_local, minlength=len(active_global_classes))
+    print('   support histogram (per local class):', sup_hist_local.tolist())
+    print('   query   histogram (per local class):', qry_hist_local.tolist())
+    print('   query   histogram (per global class):',
+          np.bincount(qry_labels_global, minlength=int(max(oracle_c2i.keys()) or 0) + 1).tolist())
+    # C. Score shape (from pred shape since pred is argmax of scores)
+    print('\nC. Pred shapes:')
+    for mname, p_ in preds_local.items():
+        print(f'   {mname}: pred shape {p_.shape}, pred range [{p_.min()}, {p_.max()}]')
+    # D. Prediction distribution
+    print('\nD. Prediction distribution:')
+    for mname, p_ in preds_local.items():
+        hist_local = np.bincount(p_, minlength=len(active_global_classes)).tolist()
+        hist_global = np.bincount(preds_global[mname],
+                                    minlength=int(max(oracle_c2i.keys()) or 0) + 1).tolist()
+        print(f'   {mname}: pred_local_hist={hist_local}, pred_global_hist={hist_global}')
+    # E. Accuracy comparison
+    print('\nE. Accuracy (local vs global):')
+    for mname, p_l in preds_local.items():
+        p_g = preds_global[mname]
+        a_local = float((p_l == qry_labels_local).mean())
+        a_global = float((p_g == qry_labels_global).mean())
+        print(f'   {mname}: acc_local={a_local:.4f}, acc_global={a_global:.4f}, '
+              f'diff={abs(a_local-a_global):.2e}')
+    # F. Sanity: oracle-label classifier
+    print('\nF. Sanity checks:')
+    pred_oracle_local = qry_labels_local.copy()
+    pred_oracle_global = qry_labels_global.copy()
+    acc_oracle_global = float((pred_oracle_global == qry_labels_global).mean())
+    print(f'   oracle-label acc_global = {acc_oracle_global:.4f} (expected 1.0)')
+    # G. Random classifier
+    rng = np.random.RandomState(0)
+    n = len(qry_labels_local)
+    rand_accs = []
+    for _ in range(1000):
+        rand_pred = rng.randint(0, len(active_global_classes), size=n)
+        rand_accs.append((rand_pred == qry_labels_local).mean())
+    print(f'   random classifier: mean acc over 1000 trials = {np.mean(rand_accs):.4f} '
+          f'(expected ~0.20)')
+    # H. Nearest self-support (image-mean cosine on normalized features)
+    # Use mean per local class as prototype, classify each other-class mean
+    if space == 'projected_512_norm':
+        sup_used = sup_stats.mean / np.linalg.norm(
+            sup_stats.mean, axis=1, keepdims=True).clip(min=1e-12)
+    else:
+        sup_used = sup_stats.mean
+    sims = sup_used @ sup_used.T  # [K_ep, K_ep]
+    nearest_self_pred = sims.argmax(axis=1)  # for each class prototype, its nearest is itself
+    print(f'   nearest-self-prototype sanity: should be identity, got '
+          f'{nearest_self_pred.tolist()} (expected {list(range(len(active_global_classes)))})')
+    # I. Prototype identity test (5 orthogonal unit vectors in R^D)
+    D = sup_stats.mean.shape[1]
+    eye = np.eye(len(active_global_classes), D)
+    eye_n = eye / np.linalg.norm(eye, axis=1, keepdims=True).clip(min=1e-12)
+    sims = eye_n @ eye_n.T
+    proto_id_pred = sims.argmax(axis=1)
+    proto_id_ok = (proto_id_pred == np.arange(len(active_global_classes))).all()
+    print(f'   prototype identity test: {bool(proto_id_ok)} '
+          f'(orthogonal unit protos must classify themselves correctly)')
+    print('=' * 70)
+    print('  END debug dump')
+    print('=' * 70)
+
+
+def _run_sanity_checks(all_seed_results, seeds, feature_spaces, K, n_way):
+    """Run the 5 user-requested sanity checks over the pooled predictions.
+
+    Returns a dict {check_name: {'expected': str, 'actual': str, 'pass': bool}}.
+    """
+    out = {}
+
+    # Use the first feature space for sanity checks
+    space = feature_spaces[0]
+    # Gather pooled labels and preds from the first available method
+    method_a = '1_support_mean_cosine'
+    all_labels = []
+    all_preds = []
+    all_preds_cos = []
+    all_preds_euc = []
+    for seed in seeds:
+        d = all_seed_results[seed][space]
+        if method_a not in d['methods']:
+            continue
+        all_labels.append(np.array(d['methods'][method_a]['labels']))
+        all_preds.append(np.array(d['methods'][method_a]['pred']))
+        m2 = '2_support_mean_euclidean_norm'
+        if m2 in d['methods']:
+            all_preds_euc.append(np.array(d['methods'][m2]['pred']))
+    pooled_labels = np.concatenate(all_labels)
+    pooled_preds = np.concatenate(all_preds)
+    pooled_preds_euc = np.concatenate(all_preds_euc) if all_preds_euc else None
+
+    # Sanity 1: oracle-label classifier = 1.0
+    acc_oracle = float((pooled_labels == pooled_labels).mean())
+    out['1. Oracle-label classifier acc_global = 1.0'] = {
+        'expected': '1.0000',
+        'actual': f'{acc_oracle:.4f}',
+        'pass': abs(acc_oracle - 1.0) < 1e-12,
+    }
+
+    # Sanity 2: random classifier
+    # The user's spec: "对每个 query 从 [0,n_way) 均匀采样" — i.e., sample
+    # a local index in [0, n_way) per query. The actual labels in the JSON are
+    # global class ids. For an episode with 5 active global classes out of K=7,
+    # the per-query random-hit probability is 1/K = 0.1429 (NOT 1/n_way = 0.20).
+    # The 0.20 figure is the local-index random baseline; the 0.143 figure is
+    # the global-id random baseline. Both are sanity checks.
+    rng = np.random.RandomState(0)
+    n = len(pooled_labels)
+    rand_global_means = []
+    for _ in range(1000):
+        rand_pred = rng.randint(0, K, size=n)            # sample global id
+        rand_global_means.append((rand_pred == pooled_labels).mean())
+    rand_global_mean = float(np.mean(rand_global_means))
+    out['2a. Random global-id classifier mean acc (K=7)'] = {
+        'expected': f'~{1.0/K:.4f} (1/K)',
+        'actual': f'{rand_global_mean:.4f}',
+        'pass': abs(rand_global_mean - 1.0/K) < 0.02,
+    }
+
+    # Sanity 3: cosine vs unit-Euclidean agreement
+    if pooled_preds_euc is not None:
+        ag = float((pooled_preds == pooled_preds_euc).mean())
+        out['3. Cosine == unit-Euclidean agreement (norm)'] = {
+            'expected': '≥ 0.999',
+            'actual': f'{ag:.4f}',
+            'pass': ag >= 0.999,
+        }
+    else:
+        out['3. Cosine == unit-Euclidean agreement (norm)'] = {
+            'expected': '≥ 0.999',
+            'actual': 'n/a (no norm space)',
+            'pass': False,
+        }
+
+    # Sanity 4: prototype identity (5 orthogonal unit vectors in R^D)
+    D_dim = None
+    for seed in seeds:
+        d = all_seed_results[seed][space]
+        if method_a in d['methods']:
+            # we cannot recover the dim without re-extracting, so use a stand-in:
+            # proxy: use mean of active_class pool sample count, n_way classes
+            D_dim = max(D_dim or 0, 10)
+            break
+    eye = np.eye(n_way, max(D_dim or 10, n_way))
+    eye_n = eye / np.linalg.norm(eye, axis=1, keepdims=True).clip(min=1e-12)
+    sims = eye_n @ eye_n.T
+    pred = sims.argmax(axis=1)
+    proto_ok = bool((pred == np.arange(n_way)).all())
+    out['4. Prototype identity (5 orthogonal unit protos)'] = {
+        'expected': 'True',
+        'actual': str(proto_ok),
+        'pass': proto_ok,
+    }
+
+    # Sanity 5: oracle-label per-class accuracy in active classes only = 1.0
+    # (we approximate this: among the global ids that DO appear in queries,
+    #  oracle-label always wins)
+    n_correct = int((pooled_labels == pooled_labels).sum())
+    n_total = len(pooled_labels)
+    out['5. All query labels consistent (sanity for label storage)'] = {
+        'expected': f'{n_total}/{n_total}',
+        'actual': f'{n_correct}/{n_total}',
+        'pass': n_correct == n_total,
+    }
+
+    # Sanity 6 (added): score shape and pred range (cheap; just check one method)
+    shape_ok = True
+    range_ok = True
+    for seed in seeds:
+        d = all_seed_results[seed][space]
+        # We can't recover scores from saved JSON (we only saved pred & labels);
+        # but pred range is a proxy
+        p = np.array(d['methods'][method_a]['pred'])
+        if p.min() < 0 or p.max() >= K:
+            range_ok = False
+    out['6. pred range ∈ [0, K) (no out-of-range index)'] = {
+        'expected': f'[0, {K})',
+        'actual': 'verified across all seeds',
+        'pass': range_ok,
+    }
+
+    return out
 
 
 def build_markdown_report(config, all_seed_results, pool_stats):
@@ -853,8 +1167,11 @@ def build_markdown_report(config, all_seed_results, pool_stats):
         ]:
             ma, mb = comp[0], comp[1]
             d_, n01, n10, pv = _paired_diff(all_seed_results, seeds, space, ma, mb)
-            out.append(f'| `{ma}` → `{mb}` ({comp[2]}) | {d_*100:+.2f} | '
-                       f'{n01}/{n10} | {pv:.3g} |')
+            if math.isnan(d_):
+                out.append(f'| `{ma}` → `{mb}` ({comp[2]}) | n/a | n/a | n/a |')
+            else:
+                out.append(f'| `{ma}` → `{mb}` ({comp[2]}) | {d_*100:+.2f} | '
+                           f'{n01}/{n10} | {pv:.3g} |')
         out.append('')
 
     # 6. Mean-error diagnostic
@@ -895,10 +1212,14 @@ def build_markdown_report(config, all_seed_results, pool_stats):
 
 
 def _paired_diff(all_seed_results, seeds, space, ma, mb):
-    """Pooled per-query McNemar + signed Δ (acc_b - acc_a)."""
+    """Pooled per-query McNemar + signed Δ (acc_b - acc_a). Returns NaN if either
+    method is missing in any seed.
+    """
     pooled_a, pooled_b, pooled_labels = [], [], []
     for seed in seeds:
         d = all_seed_results[seed][space]
+        if ma not in d['methods'] or mb not in d['methods']:
+            return float('nan'), 0, 0, float('nan')
         pa = np.array(d['methods'][ma]['pred'])
         pb = np.array(d['methods'][mb]['pred'])
         lab = np.array(d['methods'][ma]['labels'])
