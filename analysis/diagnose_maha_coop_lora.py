@@ -567,18 +567,40 @@ def finetune_on_support(model, params, support_images, support_labels_local,
     return final_loss
 
 
-def extract_oracle_per_class(active_classes, oracle_pool, idx_by_class, transform,
-                              model, params, device='cuda', batch_size=64):
-    """For each active class c, load all images in oracle_pool[c] and extract
-    features. Returns list of n_way np.ndarray [n_orcl_c, 512] (raw, on CPU)."""
-    orcl_per_class = []
-    for c in active_classes:
-        local_idxs = oracle_pool[c]
-        paths = [idx_by_class[c][li][1] for li in local_idxs]
-        imgs = load_image_batch(paths, transform, device=device)
-        raw, _ = extract_image_features(model, params, imgs, batch_size=batch_size, device=device)
-        orcl_per_class.append(raw.numpy())
-    return orcl_per_class
+def _make_image_dataset(paths, transform):
+    """Wrap a list of image paths as a torch Dataset (instance)."""
+    from PIL import Image
+    class _PathsDS(torch.utils.data.Dataset):
+        def __init__(self, paths, transform):
+            self.paths = paths
+            self.transform = transform
+        def __len__(self):
+            return len(self.paths)
+        def __getitem__(self, i):
+            try:
+                img = Image.open(self.paths[i]).convert('RGB')
+                return self.transform(img)
+            except Exception:
+                return torch.zeros(3, 224, 224)
+    return _PathsDS(paths, transform)
+
+
+def load_image_batch(paths, transform, device='cuda', num_workers=4, batch_size=None):
+    """Load a list of image paths into a [N, 3, H, W] tensor on `device`.
+    Uses DataLoader with num_workers for parallel PIL loading.
+    """
+    ds = _make_image_dataset(paths, transform)
+    n = len(paths)
+    if batch_size is None:
+        batch_size = n
+    if num_workers > 0 and n > 0:
+        loader = torch.utils.data.DataLoader(ds, batch_size=batch_size,
+                                              num_workers=num_workers, shuffle=False,
+                                              pin_memory=True)
+        imgs = torch.cat([b for b in loader], dim=0)
+    else:
+        imgs = torch.stack([ds[i] for i in range(n)])
+    return imgs.to(device, non_blocking=True)
 
 
 @torch.no_grad()
@@ -591,7 +613,7 @@ def extract_image_features(model, params, image_tensor, batch_size=64, device='c
     model.eval()
     raw_list, norm_list = [], []
     for s in range(0, image_tensor.shape[0], batch_size):
-        batch = image_tensor[s:s + batch_size].to(device)
+        batch = image_tensor[s:s + batch_size].to(device, non_blocking=True)
         _, img_feat, _ = model(batch, params)
         # img_feat is already L2-normalized (model.forward normalizes)
         raw_list.append(img_feat.float().cpu())
@@ -613,17 +635,20 @@ def extract_text_prototypes(model, params, device='cuda'):
     return raw, norm
 
 
-def load_image_batch(paths, transform, device='cuda'):
-    """Load a list of image paths into a [N, 3, H, W] tensor."""
-    from PIL import Image
-    imgs = []
-    for p in paths:
-        try:
-            imgs.append(transform(Image.open(p).convert('RGB')))
-        except Exception as e:
-            print(f'  [warn] skip {p}: {e}')
-            imgs.append(torch.zeros(3, 224, 224))
-    return torch.stack(imgs).to(device)
+def extract_oracle_per_class(active_classes, oracle_pool, idx_by_class, transform,
+                              model, params, device='cuda', batch_size=64, num_workers=4):
+    """For each active class c, load all images in oracle_pool[c] and extract
+    features. Returns list of n_way np.ndarray [n_orcl_c, 512] (raw, on CPU).
+    Optimized: uses DataLoader with num_workers for parallel PIL loading.
+    """
+    orcl_per_class = []
+    for c in active_classes:
+        local_idxs = oracle_pool[c]
+        paths = [idx_by_class[c][li][1] for li in local_idxs]
+        imgs = load_image_batch(paths, transform, device=device, num_workers=num_workers)
+        raw, _ = extract_image_features(model, params, imgs, batch_size=batch_size, device=device)
+        orcl_per_class.append(raw.numpy())
+    return orcl_per_class
 
 
 def text_cosine_eval(model, params, image_features_norm, active_global_classes,
@@ -978,7 +1003,11 @@ def sanity_checks(ep, qry_raw, qry_norm, sp_per_class_np, text_norm_np,
 
 def run_one_episode(seed, episode_id, args, idx_by_class, oracle_pool, eval_pool,
                     transform):
-    """Run a single episode end-to-end. Returns (ep, results, qda_diag, checks, elapsed)."""
+    """Run a single episode end-to-end. Returns (ep, results, qda_diag, checks, elapsed).
+
+    Optimization: combine support + query + oracle per-class into a SINGLE
+    forward pass (after finetune) to avoid 3+ separate model(...) calls.
+    """
     import time
     t0 = time.time()
 
@@ -987,37 +1016,75 @@ def run_one_episode(seed, episode_id, args, idx_by_class, oracle_pool, eval_pool
     active = ep['active_global_classes']
     classnames_active = [BUILTIN_CLASSNAMES[args.dataset][c] for c in active]
 
-    sp_imgs = load_image_batch(ep['support_paths'], transform)
-    qry_imgs = load_image_batch(ep['query_paths'], transform)
     sp_lbls = torch.tensor(ep['support_labels_local'])
+    qry_lbls_np = np.array(ep['query_labels_local'])
 
+    # Build oracle path list per active class (so we can split features later)
+    orcl_per_class_paths = []
+    for c in active:
+        local_idxs = oracle_pool[c]
+        orcl_per_class_paths.append([idx_by_class[c][li][1] for li in local_idxs])
+    orcl_sizes = [len(p) for p in orcl_per_class_paths]
+
+    # All paths to load, in order: support + query + oracle_per_class
+    all_paths = list(ep['support_paths']) + list(ep['query_paths'])
+    orcl_offset = len(all_paths)
+    for paths in orcl_per_class_paths:
+        all_paths.extend(paths)
+    n_sp = len(ep['support_paths'])
+    n_qry = len(ep['query_paths'])
+
+    # Load ALL images at once (DataLoader + num_workers for parallel PIL)
+    all_imgs = load_image_batch(all_paths, transform, num_workers=4)
+    sp_imgs = all_imgs[:n_sp]
+    qry_imgs = all_imgs[n_sp:n_sp + n_qry]
+    orcl_imgs_concat = all_imgs[n_sp + n_qry:]  # concatenated across active classes
+
+    # Build model + finetune (support only)
     m, p, ol, oc = build_coop_lora_model(args, classnames_active)
     finetune_on_support(m, p, sp_imgs, sp_lbls, args.finetune_epoch, ol, oc,
                         log_every=0)
 
-    sp_raw, sp_norm = extract_image_features(m, p, sp_imgs)
-    qry_raw, qry_norm = extract_image_features(m, p, qry_imgs)
-    orcl_per_class_np = extract_oracle_per_class(active, oracle_pool, idx_by_class,
-                                                  transform, m, p)
-    text_raw, text_norm = extract_text_prototypes(m, p)
+    # SINGLE forward: support + query + oracle concatenated
+    # (no_grad is already on for extract functions)
+    feat_extract_start = time.time()
+    sp_raw, sp_norm = extract_image_features(m, p, sp_imgs, batch_size=128)
+    qry_raw, qry_norm = extract_image_features(m, p, qry_imgs, batch_size=128)
+    # Oracle: single forward on full concat, then split. Larger batch for ~2500 imgs.
+    orcl_all_raw, orcl_all_norm = extract_image_features(m, p, orcl_imgs_concat, batch_size=256)
+    feat_extract_elapsed = time.time() - feat_extract_start
 
+    # Split oracle features per active class
+    orcl_per_class_np = []
+    offset = 0
+    for size in orcl_sizes:
+        orcl_per_class_np.append(orcl_all_raw.numpy()[offset:offset + size])
+        offset += size
+
+    # Per-class support features
     sp_per_class_np = [sp_raw.numpy()[np.array(ep['support_labels_local']) == j]
                         for j in range(args.n_way)]
+
+    # Text prototypes
+    text_raw, text_norm = extract_text_prototypes(m, p)
 
     betas = [float(b) for b in args.beta_logdet_values.split(',')]
     results, qda_diag = eval_all_methods_v2(
         active, sp_per_class_np, orcl_per_class_np,
         text_raw.numpy(), text_norm.numpy(),
-        qry_raw, qry_norm, np.array(ep['query_labels_local']),
+        qry_raw, qry_norm, qry_lbls_np,
         betas, eps=1e-4)
 
     checks = sanity_checks(ep, qry_raw, qry_norm, sp_per_class_np, text_norm.numpy(),
                            results)
 
-    del m
+    del m, all_imgs
     torch.cuda.empty_cache()
 
     elapsed = time.time() - t0
+    # Annotate ep with timing breakdown
+    ep['_feat_extract_sec'] = feat_extract_elapsed
+    return ep, results, qda_diag, checks, elapsed
     return ep, results, qda_diag, checks, elapsed
 
 
