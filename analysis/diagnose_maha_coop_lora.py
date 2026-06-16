@@ -567,6 +567,70 @@ def finetune_on_support(model, params, support_images, support_labels_local,
     return final_loss
 
 
+@torch.no_grad()
+def extract_image_features(model, params, image_tensor, batch_size=64, device='cuda'):
+    """Run model on a tensor of images, return (raw_post_proj [N, 512] cpu, norm [N, 512] cpu).
+
+    Uses model(...) which returns (logits, image_features, text_features).
+    We don't use the logits here, just image_features (post-projection 512-dim).
+    """
+    model.eval()
+    raw_list, norm_list = [], []
+    for s in range(0, image_tensor.shape[0], batch_size):
+        batch = image_tensor[s:s + batch_size].to(device)
+        _, img_feat, _ = model(batch, params)
+        # img_feat is already L2-normalized (model.forward normalizes)
+        raw_list.append(img_feat.float().cpu())
+        norm_list.append(F.normalize(img_feat.float(), dim=-1).cpu())
+    raw = torch.cat(raw_list, dim=0)
+    norm = torch.cat(norm_list, dim=0)
+    return raw, norm
+
+
+@torch.no_grad()
+def extract_text_prototypes(model, params, device='cuda'):
+    """Extract CoOp learned text prototypes. Returns (raw [K, 512] cpu, norm [K, 512] cpu)."""
+    model.eval()
+    prompts = model.prompt_learner()
+    text_features = model.text_encoder(prompts, model.prompt_learner.tokenized_prompts, params)
+    # text_features is L2-normalized (model.forward normalizes)
+    raw = text_features.float().cpu()
+    norm = F.normalize(raw, dim=-1)
+    return raw, norm
+
+
+def load_image_batch(paths, transform, device='cuda'):
+    """Load a list of image paths into a [N, 3, H, W] tensor."""
+    from PIL import Image
+    imgs = []
+    for p in paths:
+        try:
+            imgs.append(transform(Image.open(p).convert('RGB')))
+        except Exception as e:
+            print(f'  [warn] skip {p}: {e}')
+            imgs.append(torch.zeros(3, 224, 224))
+    return torch.stack(imgs).to(device)
+
+
+def text_cosine_eval(model, params, image_features_norm, active_global_classes,
+                     label_names_global):
+    """Method A: CoOp learned text prototype + cosine.
+
+    The model's text_features has length K_active = len(active_global_classes) = n_way
+    (because PromptLearner was built with only the n_way classnames for this episode).
+    So we don't need to index by global class — text_features is already in the
+    right (local) order. We just match by index 0..n_way-1.
+
+    Returns: preds [Q] (local class indices in [0, n_way-1])
+    """
+    text_raw, text_norm = extract_text_prototypes(model, params)
+    # text_norm shape: [n_way, 512] — already in local order matching active_global_classes
+    if image_features_norm.shape[1] != 512:
+        image_features_norm = F.normalize(image_features_norm.float(), dim=-1)
+    sim = image_features_norm @ text_norm.t()  # [Q, n_way]
+    return sim.argmax(dim=-1), sim
+
+
 if __name__ == '__main__':
     args = parse_args()
     seeds = [int(s) for s in args.seeds.split(',')]
@@ -673,6 +737,33 @@ if __name__ == '__main__':
         print(f'    eval logits: {tuple(logits.shape)}, acc on support: '
               f'{(logits.argmax(-1) == sp_labels[:1]).float().item():.0f}')
         print('[OK] Task 4 dryrun complete')
+
+        # Task 5 self-check: 3-episode text-cosine baseline
+        print('-' * 40)
+        print('Task 5 dryrun: 3-episode text-cosine baseline (target: ~51% on ISIC)')
+        n_test_eps = 3
+        accs = []
+        for ep_id in range(n_test_eps):
+            ep = sample_episode(eval_pool, idx_by_c, args.n_way, args.n_shot, args.n_query,
+                                seed=1, episode_id=ep_id)
+            classnames_active = [BUILTIN_CLASSNAMES[args.dataset][c] for c in ep['active_global_classes']]
+            sp_imgs = load_image_batch(ep['support_paths'], transform)
+            qry_imgs = load_image_batch(ep['query_paths'], transform)
+            sp_lbls = torch.tensor(ep['support_labels_local'])
+            # Per-episode: build fresh model, finetune, extract, eval
+            m, p, ol, oc = build_coop_lora_model(args, classnames_active)
+            finetune_on_support(m, p, sp_imgs, sp_lbls, args.finetune_epoch, ol, oc,
+                                log_every=0)
+            qry_raw, qry_norm = extract_image_features(m, p, qry_imgs)
+            preds, _ = text_cosine_eval(m, p, qry_norm, ep['active_global_classes'],
+                                        BUILTIN_CLASSNAMES[args.dataset])
+            qry_lbls = torch.tensor(ep['query_labels_local'])
+            acc = (preds == qry_lbls).float().mean().item()
+            accs.append(acc)
+            print(f'    ep {ep_id}: acc={acc*100:.2f}%  active={ep["active_global_classes"]}')
+        mean_acc = np.mean(accs) * 100
+        print(f'  mean acc over {n_test_eps} eps: {mean_acc:.2f}%  (target ~51%, tolerance ±2pp)')
+        print('[OK] Task 5 dryrun complete')
     else:
         print('  [skip] no CUDA available')
     print('[OK] Task 3 dryrun complete')
