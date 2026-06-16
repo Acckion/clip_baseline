@@ -475,6 +475,98 @@ class CustomCLIP(torch.nn.Module):
         return logits, image_features, text_features
 
 
+def cast_lora_to_fp16(list_lora_layers):
+    """Cast LoRA-wrapped Linear weights, biases, and LoRA A/B matrices to fp16.
+    Required because the project's `clip/model.py:LayerNorm` casts to fp32
+    internally, breaking the fp16 input -> fp16 weight chain.
+    See MEMORY #60 LoRA dtype trap. (MEMORY #62: use .data.half() not .type())"""
+    for layer in list_lora_layers:
+        for proj in (layer.q_proj, layer.k_proj, layer.v_proj, layer.proj):
+            proj.weight.data = proj.weight.data.half()
+            if proj.bias is not None:
+                proj.bias.data = proj.bias.data.half()
+        for attr in ('w_lora_A', 'w_lora_B', 'q_lora_A', 'q_lora_B',
+                     'k_lora_A', 'k_lora_B', 'v_lora_A', 'v_lora_B',
+                     'o_lora_A', 'o_lora_B'):
+            if hasattr(layer, attr):
+                p = getattr(layer, attr)
+                if p is not None:
+                    p.data = p.data.half()
+
+
+def build_coop_lora_model(args, classnames, device='cuda'):
+    """Build a fresh per-episode CoOp+LoRA model. Mirrors
+    coop_lora_trainer.py:2368-2424 sequence.
+
+    Returns: (model, params, optimizer_lora, optimizer_coop)
+    """
+    from loralib.utils import apply_lora, get_lora_parameters
+    clip_model = load_clip_to_cpu(args.backbone)
+    lora_args = _LoraArgsProxy(args)
+    list_lora_layers = apply_lora(lora_args, clip_model)
+    cast_lora_to_fp16(list_lora_layers)
+    model = CustomCLIP(args, classnames, clip_model)
+    model = model.to(device)
+    params = _Params()
+    _populate_visual_params(params, clip_model)
+    # Optimizers (mirrors coop_lora_trainer.py:2409-2424)
+    lora_params = get_lora_parameters(model)
+    coop_params = [p for n, p in model.named_parameters() if 'prompt_learner' in n]
+    optimizer_lora = torch.optim.AdamW(lora_params, lr=args.lora_lr)
+    optimizer_coop = torch.optim.SGD(coop_params, lr=args.coop_lr,
+                                      momentum=0.9, weight_decay=5e-4)
+    return model, params, optimizer_lora, optimizer_coop
+
+
+def freeze_visual_for_finetune(model):
+    """Freeze all params except prompt_learner and LoRA. Mirrors
+    coop_lora_trainer.py:2384-2395."""
+    for n, p in model.named_parameters():
+        if 'lora_' not in n and 'prompt_learner' not in n:
+            p.requires_grad = False
+    n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    n_total = sum(p.numel() for p in model.parameters())
+    return n_trainable, n_total
+
+
+def finetune_on_support(model, params, support_images, support_labels_local,
+                        n_epoch, opt_lora, opt_coop, device='cuda',
+                        log_every=0):
+    """Per-episode CoOp+LoRA finetune on the 5-shot support set.
+
+    Mirrors coop_lora_trainer.py:2757-2963 training loop:
+      - CrossEntropy loss
+      - logit_scale=4 (5-shot) or 2 (1-shot)
+      - SGD(CoOp) + AdamW(LoRA) optimizers
+      - batch_size=9999 (all support in one step)
+
+    Returns: final loss (for logging).
+    """
+    assert support_images.shape[0] == support_labels_local.shape[0]
+    model.train()
+    n_params_trainable, n_params_total = freeze_visual_for_finetune(model)
+    if log_every > 0:
+        print(f'    [finetune] trainable {n_params_trainable}/{n_params_total} '
+              f'({n_params_trainable/n_params_total*100:.2f}%)')
+    ce = torch.nn.CrossEntropyLoss()
+    final_loss = float('nan')
+    for ep in range(n_epoch):
+        opt_lora.zero_grad()
+        opt_coop.zero_grad()
+        logits, _, _ = model(support_images.to(device), params)
+        loss = ce(logits, support_labels_local.to(device))
+        loss.backward()
+        opt_lora.step()
+        opt_coop.step()
+        final_loss = loss.item()
+        if log_every > 0 and (ep + 1) % log_every == 0:
+            print(f'    [finetune] epoch {ep+1}/{n_epoch}  loss={final_loss:.4f}')
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad = False
+    return final_loss
+
+
 if __name__ == '__main__':
     args = parse_args()
     seeds = [int(s) for s in args.seeds.split(',')]
@@ -552,6 +644,35 @@ if __name__ == '__main__':
             logits, img_feat, txt_feat = model(zero_img, params_local)
         print(f'  image forward (zeros): logits {tuple(logits.shape)}, img_feat {tuple(img_feat.shape)}, txt_feat {tuple(txt_feat.shape)}')
         print(f'  img_feat norm: {img_feat.norm(dim=-1).item():.4f}, txt_feat norm: {txt_feat.norm(dim=-1).mean().item():.4f}')
+
+        # Task 4 self-check: build model + finetune for 5 epochs on dummy support
+        print('-' * 40)
+        print('Task 4 dryrun: build model + 5-epoch finetune on dummy support (5x5 = 25 imgs)')
+        from PIL import Image
+        import numpy as np
+        # Load 25 real images for 5-way 5-shot (5 per active class)
+        active = ep['active_global_classes']
+        sp_paths = ep['support_paths']
+        transform = get_image_transform(args.image_size)
+        sp_imgs = []
+        for p in sp_paths:
+            sp_imgs.append(transform(Image.open(p).convert('RGB')))
+        sp_imgs = torch.stack(sp_imgs).cuda()  # [25, 3, 224, 224]
+        sp_labels = torch.tensor(ep['support_labels_local']).cuda()  # [25]
+        # Build fresh model (mimics per-episode finetune)
+        classnames_active = [BUILTIN_CLASSNAMES[args.dataset][c] for c in active]
+        model2, params2, opt_l, opt_c = build_coop_lora_model(args, classnames_active)
+        n_tr, n_tot = freeze_visual_for_finetune(model2)
+        print(f'    trainable / total: {n_tr} / {n_tot}  ({n_tr/n_tot*100:.3f}%)')
+        loss = finetune_on_support(model2, params2, sp_imgs, sp_labels, 5, opt_l, opt_c,
+                                   log_every=1)
+        print(f'    final loss after 5-epoch finetune: {loss:.4f}')
+        # Verify eval forward still works
+        with torch.no_grad():
+            logits, img_feat, txt_feat = model2(sp_imgs[:1], params2)
+        print(f'    eval logits: {tuple(logits.shape)}, acc on support: '
+              f'{(logits.argmax(-1) == sp_labels[:1]).float().item():.0f}')
+        print('[OK] Task 4 dryrun complete')
     else:
-        print('  [skip] no CUDA available; text/image forward not tested on CPU')
+        print('  [skip] no CUDA available')
     print('[OK] Task 3 dryrun complete')
