@@ -66,28 +66,28 @@
 
 | space | method | overall | macro | balanced |
 |---|---|---|---|---|
-| projected_512_raw | `1_support_mean_cosine` | 14.66% ± 0.21% | 14.55% ± 0.18% | 14.66% |
-| projected_512_raw | `2_support_mean_euclidean_norm` | 14.66% ± 0.21% | 14.55% ± 0.18% | 14.66% |
-| projected_512_raw | `3_support_mean_euclidean_raw` | 14.67% ± 0.19% | 14.56% ± 0.16% | 14.67% |
-| projected_512_raw | `4_support_diag_maha` | 13.84% ± 0.28% | 13.74% ± 0.33% | 13.84% |
-| projected_512_raw | `5_support_shared_maha` | 14.69% ± 0.16% | 14.58% ± 0.13% | 14.69% |
-| projected_512_raw | `6_oracle_diag_maha` | 14.36% ± 0.26% | 14.25% ± 0.24% | 14.36% |
-| projected_512_raw | `7_oracle_shared_maha` | 14.74% ± 0.10% | 14.63% ± 0.07% | 14.74% |
-| projected_512_raw | `8_oracle_diag_qda` | 14.72% ± 0.19% | 14.61% ± 0.18% | 14.72% |
-| projected_512_raw | `9_full_stat_cosine` | 14.35% ± 0.61% | 14.24% ± 0.58% | 14.35% |
-| projected_512_raw | `10_full_stat_maha` | 13.79% ± 0.84% | 13.68% ± 0.79% | 13.79% |
-| projected_512_raw | `11_full_stat_qda` | 14.24% ± 0.72% | 14.13% ± 0.69% | 14.24% |
-| projected_512_norm | `1_support_mean_cosine` | 14.66% ± 0.17% | 14.55% ± 0.14% | 14.66% |
-| projected_512_norm | `2_support_mean_euclidean_norm` | 14.66% ± 0.17% | 14.55% ± 0.14% | 14.66% |
-| projected_512_norm | `3_support_mean_euclidean_raw` | 14.67% ± 0.15% | 14.56% ± 0.12% | 14.67% |
-| projected_512_norm | `4_support_diag_maha` | 14.11% ± 0.35% | 14.01% ± 0.37% | 14.11% |
-| projected_512_norm | `5_support_shared_maha` | 14.64% ± 0.11% | 14.53% ± 0.09% | 14.64% |
-| projected_512_norm | `6_oracle_diag_maha` | 14.36% ± 0.28% | 14.26% ± 0.26% | 14.36% |
-| projected_512_norm | `7_oracle_shared_maha` | 14.69% ± 0.09% | 14.58% ± 0.05% | 14.69% |
-| projected_512_norm | `8_oracle_diag_qda` | 14.86% ± 0.25% | 14.75% ± 0.28% | 14.86% |
-| projected_512_norm | `9_full_stat_cosine` | 14.35% ± 0.61% | 14.24% ± 0.58% | 14.35% |
-| projected_512_norm | `10_full_stat_maha` | 14.14% ± 0.11% | 14.02% ± 0.17% | 14.14% |
-| projected_512_norm | `11_full_stat_qda` | 14.22% ± 0.13% | 14.10% ± 0.19% | 14.22% |
+| projected_512_raw | `1_support_mean_cosine` | 40.75% ± 0.09% | 40.86% ± 0.11% | 40.75% |
+| projected_512_raw | `2_support_mean_euclidean_norm` | 40.75% ± 0.09% | 40.86% ± 0.11% | 40.75% |
+| projected_512_raw | `3_support_mean_euclidean_raw` | 40.94% ± 0.17% | 41.05% ± 0.25% | 40.94% |
+| projected_512_raw | `4_support_diag_maha` | 36.10% ± 0.62% | 36.13% ± 0.72% | 36.10% |
+| projected_512_raw | `5_support_shared_maha` | 42.54% ± 0.14% | 42.66% ± 0.22% | 42.54% |
+| projected_512_raw | `6_oracle_diag_maha` | 43.44% ± 0.29% | 43.44% ± 0.43% | 43.44% |
+| projected_512_raw | `7_oracle_shared_maha` | 42.44% ± 0.23% | 42.55% ± 0.32% | 42.44% |
+| projected_512_raw | `8_oracle_diag_qda` | 44.53% ± 0.20% | 44.64% ± 0.36% | 44.53% |
+| projected_512_raw | `9_full_stat_cosine` | 56.67% ± 0.57% | 56.85% ± 0.62% | 56.67% |
+| projected_512_raw | `10_full_stat_maha` | 55.73% ± 1.01% | 55.64% ± 0.90% | 55.73% |
+| projected_512_raw | `11_full_stat_qda` | 60.23% ± 0.40% | 60.39% ± 0.38% | 60.23% |
+| projected_512_norm | `1_support_mean_cosine` | 40.79% ± 0.07% | 40.90% ± 0.13% | 40.79% |
+| projected_512_norm | `2_support_mean_euclidean_norm` | 40.79% ± 0.07% | 40.90% ± 0.13% | 40.79% |
+| projected_512_norm | `3_support_mean_euclidean_raw` | 40.82% ± 0.09% | 40.93% ± 0.15% | 40.82% |
+| projected_512_norm | `4_support_diag_maha` | 40.01% ± 0.52% | 40.07% ± 0.60% | 40.01% |
+| projected_512_norm | `5_support_shared_maha` | 42.11% ± 0.14% | 42.22% ± 0.22% | 42.11% |
+| projected_512_norm | `6_oracle_diag_maha` | 43.39% ± 0.22% | 43.39% ± 0.37% | 43.39% |
+| projected_512_norm | `7_oracle_shared_maha` | 42.31% ± 0.25% | 42.42% ± 0.37% | 42.31% |
+| projected_512_norm | `8_oracle_diag_qda` | 20.32% ± 0.25% | 20.74% ± 0.53% | 20.32% |
+| projected_512_norm | `9_full_stat_cosine` | 56.67% ± 0.57% | 56.85% ± 0.62% | 56.67% |
+| projected_512_norm | `10_full_stat_maha` | 21.21% ± 0.73% | 21.16% ± 0.51% | 21.21% |
+| projected_512_norm | `11_full_stat_qda` | 20.52% ± 0.38% | 20.45% ± 0.11% | 20.52% |
 
 ## 5. Paired comparisons (per-query, across all episodes × seeds)
 
@@ -95,25 +95,25 @@
 
 | comparison | Δ (pp) | McNemar n01/n10 | p-value |
 |---|---|---|---|
-| `4_support_diag_maha` → `6_oracle_diag_maha` (support-cov → oracle-cov (class-specific Maha)) | +0.51 | 3134/2903 | 0.00307 |
-| `5_support_shared_maha` → `7_oracle_shared_maha` (support-cov → oracle-cov (shared Maha)) | +0.05 | 335/312 | 0.387 |
-| `1_support_mean_cosine` → `6_oracle_diag_maha` (cosine → oracle-class-Maha) | -0.30 | 1449/1585 | 0.0142 |
-| `6_oracle_diag_maha` → `10_full_stat_maha` (5-shot-mean+oracle-cov → oracle-mean+oracle-cov (Maha)) | -0.57 | 3006/3261 | 0.00133 |
-| `8_oracle_diag_qda` → `11_full_stat_qda` (5-shot-mean+oracle-cov+QDA → oracle-mean+oracle-cov+QDA) | -0.48 | 3071/3288 | 0.00675 |
-| `6_oracle_diag_maha` → `8_oracle_diag_qda` (oracle-Maha → oracle-QDA (class-volume correction)) | +0.37 | 1349/1184 | 0.00112 |
-| `6_oracle_diag_maha` → `7_oracle_shared_maha` (oracle class-Maha → oracle shared-Maha) | +0.39 | 1435/1261 | 0.000859 |
+| `4_support_diag_maha` → `6_oracle_diag_maha` (support-cov → oracle-cov (class-specific Maha)) | +7.34 | 7980/4678 | 2.11e-191 |
+| `5_support_shared_maha` → `7_oracle_shared_maha` (support-cov → oracle-cov (shared Maha)) | -0.10 | 613/659 | 0.207 |
+| `1_support_mean_cosine` → `6_oracle_diag_maha` (cosine → oracle-class-Maha) | +2.69 | 3584/2375 | 1.44e-55 |
+| `6_oracle_diag_maha` → `10_full_stat_maha` (5-shot-mean+oracle-cov → oracle-mean+oracle-cov (Maha)) | +12.29 | 10263/4732 | 0 |
+| `8_oracle_diag_qda` → `11_full_stat_qda` (5-shot-mean+oracle-cov+QDA → oracle-mean+oracle-cov+QDA) | +15.70 | 11354/4287 | 0 |
+| `6_oracle_diag_maha` → `8_oracle_diag_qda` (oracle-Maha → oracle-QDA (class-volume correction)) | +1.09 | 2628/2138 | 1.35e-12 |
+| `6_oracle_diag_maha` → `7_oracle_shared_maha` (oracle class-Maha → oracle shared-Maha) | -1.00 | 2358/2806 | 4.84e-10 |
 
 ### feature space: projected_512_norm
 
 | comparison | Δ (pp) | McNemar n01/n10 | p-value |
 |---|---|---|---|
-| `4_support_diag_maha` → `6_oracle_diag_maha` (support-cov → oracle-cov (class-specific Maha)) | +0.25 | 2108/1995 | 0.0804 |
-| `5_support_shared_maha` → `7_oracle_shared_maha` (support-cov → oracle-cov (shared Maha)) | +0.05 | 256/234 | 0.343 |
-| `1_support_mean_cosine` → `6_oracle_diag_maha` (cosine → oracle-class-Maha) | -0.30 | 1421/1554 | 0.0155 |
-| `6_oracle_diag_maha` → `10_full_stat_maha` (5-shot-mean+oracle-cov → oracle-mean+oracle-cov (Maha)) | -0.22 | 4366/4465 | 0.297 |
-| `8_oracle_diag_qda` → `11_full_stat_qda` (5-shot-mean+oracle-cov+QDA → oracle-mean+oracle-cov+QDA) | -0.64 | 6397/6686 | 0.0118 |
-| `6_oracle_diag_maha` → `8_oracle_diag_qda` (oracle-Maha → oracle-QDA (class-volume correction)) | +0.49 | 5568/5346 | 0.0344 |
-| `6_oracle_diag_maha` → `7_oracle_shared_maha` (oracle class-Maha → oracle shared-Maha) | +0.33 | 1404/1257 | 0.00464 |
+| `4_support_diag_maha` → `6_oracle_diag_maha` (support-cov → oracle-cov (class-specific Maha)) | +3.38 | 4964/3442 | 3.88e-62 |
+| `5_support_shared_maha` → `7_oracle_shared_maha` (support-cov → oracle-cov (shared Maha)) | +0.20 | 547/456 | 0.00446 |
+| `1_support_mean_cosine` → `6_oracle_diag_maha` (cosine → oracle-class-Maha) | +2.60 | 3527/2356 | 7.09e-53 |
+| `6_oracle_diag_maha` → `10_full_stat_maha` (5-shot-mean+oracle-cov → oracle-mean+oracle-cov (Maha)) | -22.18 | 4905/14886 | 0 |
+| `8_oracle_diag_qda` → `11_full_stat_qda` (5-shot-mean+oracle-cov+QDA → oracle-mean+oracle-cov+QDA) | +0.19 | 9233/9146 | 0.526 |
+| `6_oracle_diag_maha` → `8_oracle_diag_qda` (oracle-Maha → oracle-QDA (class-volume correction)) | -23.07 | 6179/16560 | 0 |
+| `6_oracle_diag_maha` → `7_oracle_shared_maha` (oracle class-Maha → oracle shared-Maha) | -1.08 | 2320/2808 | 1.01e-11 |
 
 ## 6. Mean-error diagnostic (per episode)
 
@@ -123,21 +123,21 @@ For each episode, compute `||mu_support_c - mu_oracle_c||` in normalized and raw
 
 | metric | Pearson (Δ vs mean_err_norm) | Spearman |
 |---|---|---|
-| `1_support_mean_cosine` ep-acc vs mean_err_norm | -0.072 | -0.048 |
-| `6_oracle_diag_maha` ep-acc vs mean_err_norm | -0.069 | -0.041 |
-| `8_oracle_diag_qda` ep-acc vs mean_err_norm | -0.079 | -0.051 |
-| `6_oracle_diag_maha` − `4_support_diag_maha` vs mean_err_norm | -0.074 | -0.097 |
-| `6_oracle_diag_maha` − `1_support_mean_cosine` vs mean_err_norm | -0.000 | -0.045 |
+| `1_support_mean_cosine` ep-acc vs mean_err_norm | -0.185 | -0.165 |
+| `6_oracle_diag_maha` ep-acc vs mean_err_norm | -0.124 | -0.097 |
+| `8_oracle_diag_qda` ep-acc vs mean_err_norm | -0.167 | -0.139 |
+| `6_oracle_diag_maha` − `4_support_diag_maha` vs mean_err_norm | +0.051 | +0.043 |
+| `6_oracle_diag_maha` − `1_support_mean_cosine` vs mean_err_norm | -0.092 | -0.094 |
 
 ### feature space: projected_512_norm
 
 | metric | Pearson (Δ vs mean_err_norm) | Spearman |
 |---|---|---|
-| `1_support_mean_cosine` ep-acc vs mean_err_norm | -0.075 | -0.049 |
-| `6_oracle_diag_maha` ep-acc vs mean_err_norm | -0.063 | -0.033 |
-| `8_oracle_diag_qda` ep-acc vs mean_err_norm | -0.101 | -0.105 |
-| `6_oracle_diag_maha` − `4_support_diag_maha` vs mean_err_norm | -0.067 | -0.103 |
-| `6_oracle_diag_maha` − `1_support_mean_cosine` vs mean_err_norm | -0.017 | -0.065 |
+| `1_support_mean_cosine` ep-acc vs mean_err_norm | -0.196 | -0.168 |
+| `6_oracle_diag_maha` ep-acc vs mean_err_norm | -0.124 | -0.092 |
+| `8_oracle_diag_qda` ep-acc vs mean_err_norm | +0.017 | -0.014 |
+| `6_oracle_diag_maha` − `4_support_diag_maha` vs mean_err_norm | +0.003 | -0.016 |
+| `6_oracle_diag_maha` − `1_support_mean_cosine` vs mean_err_norm | -0.112 | -0.123 |
 
 ## 7. Conditional conclusions (auto)
 
@@ -145,15 +145,17 @@ For each episode, compute `||mu_support_c - mu_oracle_c||` in normalized and raw
 
 ### feature space: projected_512_raw
 
-- **Oracle covariance ≈ support covariance** for class-Maha (Δ=+0.51pp). **Covariance estimation is NOT the primary bottleneck under fixed 5-shot mean.**
-- full_stat_maha ≈ 5-shot-mean + oracle-cov (Maha) (Δ=-0.57pp). Mean is not the dominant bottleneck under fixed covariance.
-- shared ≈ class-specific for oracle-cov Maha (Δ=+0.39pp).
-- oracle-class-Maha ≈ cosine (Δ=-0.30pp, p=0.0142).
+- **Oracle covariance > support covariance for class-Maha** (Δ=+7.34pp, McNemar p=2.11e-191). **Covariance estimation is a bottleneck when mean is fixed at 5-shot.**
+- **full_stat_maha > 5-shot-mean + oracle-cov (Maha)** (Δ=+12.29pp). **Mean estimation is a bottleneck** (replacing 5-shot mean with oracle mean helps).
+- shared ≈ class-specific for oracle-cov Maha (Δ=-1.00pp).
+- **QDA > pure Maha** (oracle class-specific) (Δ=+1.09pp). **Class-volume correction (log|Σ|) is important.**
+- **oracle-class-Maha > cosine** (Δ=+2.69pp, p=1.44e-55). Even with 5-shot mean, a class-specific Maha metric wins.
 
 ### feature space: projected_512_norm
 
-- **Oracle covariance ≈ support covariance** for class-Maha (Δ=+0.25pp). **Covariance estimation is NOT the primary bottleneck under fixed 5-shot mean.**
-- full_stat_maha ≈ 5-shot-mean + oracle-cov (Maha) (Δ=-0.22pp). Mean is not the dominant bottleneck under fixed covariance.
-- shared ≈ class-specific for oracle-cov Maha (Δ=+0.33pp).
-- oracle-class-Maha ≈ cosine (Δ=-0.30pp, p=0.0155).
+- **Oracle covariance > support covariance for class-Maha** (Δ=+3.38pp, McNemar p=3.88e-62). **Covariance estimation is a bottleneck when mean is fixed at 5-shot.**
+- full_stat_maha ≈ 5-shot-mean + oracle-cov (Maha) (Δ=-22.18pp). Mean is not the dominant bottleneck under fixed covariance.
+- class-specific > shared for oracle-cov Maha (Δ=-1.08pp). Per-class structure is informative.
+- QDA < pure Maha (oracle class-specific) (Δ=-23.07pp). Class-volume correction hurts in this space.
+- **oracle-class-Maha > cosine** (Δ=+2.60pp, p=7.09e-53). Even with 5-shot mean, a class-specific Maha metric wins.
 
