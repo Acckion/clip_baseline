@@ -47,13 +47,18 @@ def parse_args():
     p.add_argument('--n_query', type=int, default=15)
     p.add_argument('--oracle_pool_ratio', type=float, default=0.5)
     p.add_argument('--image_size', type=int, default=224)
-    p.add_argument('--backbone', default='ViT-B-16')
+    p.add_argument('--backbone', default='ViT-B/16')
     p.add_argument('--n_ctx', type=int, default=4)
     p.add_argument('--ctx_init', default='a photo of a')
     p.add_argument('--lora_r', type=int, default=4)
     p.add_argument('--lora_alpha', type=int, default=8)
     p.add_argument('--lora_dropout', type=float, default=0.0)
     p.add_argument('--lora_layer', default='0,1,2,3,4,5,6,7,8,9,10,11')
+    p.add_argument('--encoder', default='both', choices=['text', 'vision', 'both'])
+    p.add_argument('--position', default='all')
+    p.add_argument('--params', nargs='+', default=['q', 'k', 'v'])
+    p.add_argument('--csc', action='store_true', help='class-specific context')
+    p.add_argument('--ctp', default='end', help='class token position (end/middle/front)')
     p.add_argument('--finetune_epoch', type=int, default=100,
                    help='per-episode CoOp+LoRA finetune epoch count on support set '
                         '(mirrors coop_lora_trainer.py:2194). Set to 0 to use '
@@ -120,7 +125,7 @@ def start_banner(args, seeds):
     print(f'  oracle_pool_ratio: {args.oracle_pool_ratio}')
     print(f'  finetune_epoch   : {args.finetune_epoch}  (per-episode on support, '
           f'mirrors coop_lora_trainer.py:2194)')
-    print(f'  backbone         : {args.backbone}')
+    print(f'  backbone         : {args.backbone}  (NOTE: OpenAI CLIP key is "ViT-B/16" with slash)')
     print(f'  lora_r / alpha   : {args.lora_r} / {args.lora_alpha}')
     print(f'  lora_layers      : {args.lora_layer}')
     print(f'  n_ctx            : {args.n_ctx}  (init: {args.ctx_init!r})')
@@ -252,6 +257,224 @@ def verify_pool_disjoint(oracle_pool, eval_pool, idx_by_class, n_check_classes=3
     return True
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# Model code (slim copy of coop_lora_trainer.py, decision 2 + decision 4)
+# ──────────────────────────────────────────────────────────────────────────
+
+
+class _Params:
+    """Minimal params namespace: mimics coop_lora_trainer.py's params object.
+    clip/model.py:ResidualAttentionBlock.forward (line 195) requires
+    `params.aux_container[...]` to be accessible. clip/model.py:VisionTransformer.forward
+    (line 344) reads 'v_proj', 'ln_post_w/b/ln_post' from it.
+    LoRA-wrapped attention (PlainMultiheadAttentionLoRA) also reads from it.
+    We pre-populate the visual-related keys after model build."""
+
+    def __init__(self):
+        self.aux_container = {}
+        self.aux_param = 9999
+        self.aux_param2 = 9999
+        self.text_attn_drop_rate = 0.0
+        self.visual_attn_drop_rate = 0.0
+        self.lora_layer = ''
+
+
+def _populate_visual_params(params, clip_model):
+    """Mirror clip/model.py:VisionTransformer.forward line 354-358 to ensure
+    v_proj / ln_post keys are present for the visual forward path."""
+    v = clip_model.visual
+    if 'v_proj' not in params.aux_container:
+        params.aux_container['v_proj'] = v.proj
+        params.aux_container['ln_post_w'] = v.ln_post.weight
+        params.aux_container['ln_post_b'] = v.ln_post.bias
+        params.aux_container['ln_post'] = v.ln_post
+
+
+def load_clip_to_cpu(backbone):
+    """Equivalent to coop_lora_trainer.py:38-53, with explicit backbone arg."""
+    from clip import clip as openai_clip
+    url = openai_clip._MODELS[backbone]
+    model_path = openai_clip._download(url)
+    try:
+        model = torch.jit.load(model_path, map_location='cpu').eval()
+        state_dict = None
+    except RuntimeError:
+        state_dict = torch.load(model_path, map_location='cpu')
+    model = openai_clip.build_model(state_dict or model.state_dict())
+    return model
+
+
+class _LoraArgsProxy:
+    """Adapter to satisfy loralib.utils.apply_lora's args.r / args.alpha /
+    args.dropout_rate / args.position / args.params / args.encoder / args.backbone
+    naming from our flag-based parse_args. We deliberately expose the
+    names the library uses (no flag-name shadowing)."""
+
+    def __init__(self, args):
+        self.r = args.lora_r
+        self.alpha = args.lora_alpha
+        self.dropout_rate = args.lora_dropout
+        self.position = args.position
+        self.params = args.params
+        self.encoder = args.encoder
+        self.backbone = args.backbone
+
+
+def _tokenizer():
+    from clip.simple_tokenizer import SimpleTokenizer as _Tokenizer
+    return _Tokenizer()
+
+
+class TextEncoder(torch.nn.Module):
+    """Slim version of coop_lora_trainer.py:TextEncoder. The custom
+    clip/model.py:ResidualAttentionBlock.forward (line 195) requires
+    `params.aux_container[...]` to be accessible AND its attention call
+    passes `params=params` to whatever module is at `self.attn`. Stock
+    nn.MultiheadAttention fails this. So we require LoRA to be applied
+    first (which replaces self.attn with PlainMultiheadAttentionLoRA)."""
+
+    def __init__(self, clip_model):
+        super().__init__()
+        self.transformer = clip_model.transformer
+        self.positional_embedding = clip_model.positional_embedding
+        self.ln_final = clip_model.ln_final
+        self.text_projection = clip_model.text_projection
+        self.dtype = clip_model.dtype
+
+    def forward(self, prompts, tokenized_prompts, params):
+        # Use autocast to keep dtype consistent through the LayerNorm casts
+        # (clip/model.py:LayerNorm casts to fp32 internally then back).
+        # On GPU: device_type='cuda'. On CPU: device_type='cpu' with bf16.
+        with torch.amp.autocast(device_type='cuda', dtype=torch.float16, enabled=torch.cuda.is_available()):
+            x = prompts + self.positional_embedding.type(self.dtype)
+            x = x.permute(1, 0, 2)  # NLD -> LND
+            x = self.transformer(x, is_visual=False, params=params)
+            x = x.permute(1, 0, 2)  # LND -> NLD
+            x = self.ln_final(x).type(self.dtype)
+            x = x[torch.arange(x.shape[0]), tokenized_prompts.argmax(dim=-1)] @ self.text_projection
+        return x
+
+
+class PromptLearner(torch.nn.Module):
+    """Copy of coop_lora_trainer.py:PromptLearner (lines 161-285), with
+    csc/ctp/ctx_init branches kept (standard CoOp)."""
+
+    def __init__(self, args, classnames, clip_model):
+        super().__init__()
+        n_cls = len(classnames)
+        n_ctx = args.n_ctx
+        ctx_init = args.ctx_init
+        dtype = torch.float16
+        ctx_dim = clip_model.ln_final.weight.shape[0]
+        clip_imsize = clip_model.visual.input_resolution
+        cfg_imsize = args.image_size
+        assert cfg_imsize == clip_imsize, \
+            f'cfg_imsize ({cfg_imsize}) must equal clip_imsize ({clip_imsize})'
+
+        if ctx_init:
+            ctx_init = ctx_init.replace('_', ' ')
+            n_ctx = len(ctx_init.split(' '))
+            from clip import clip
+            prompt = clip.tokenize(ctx_init)
+            with torch.no_grad():
+                embedding = clip_model.token_embedding(prompt).type(dtype)
+            ctx_vectors = embedding[0, 1:1 + n_ctx, :].clone()
+            prompt_prefix = ctx_init
+        else:
+            if args.csc:
+                ctx_vectors = torch.empty(n_cls, n_ctx, ctx_dim, dtype=dtype)
+            else:
+                ctx_vectors = torch.empty(n_ctx, ctx_dim, dtype=dtype)
+            torch.nn.init.normal_(ctx_vectors, std=0.02)
+            prompt_prefix = ' '.join(['X'] * n_ctx)
+
+        self.ctx = torch.nn.Parameter(ctx_vectors)
+
+        classnames = [name.replace('_', ' ') for name in classnames]
+        tok = _tokenizer()
+        name_lens = [len(tok.encode(name)) for name in classnames]
+        prompts_text = [prompt_prefix + ' ' + name + '.' for name in classnames]
+
+        from clip import clip
+        tokenized_prompts = torch.cat([clip.tokenize(p) for p in prompts_text])
+        with torch.no_grad():
+            embedding = clip_model.token_embedding(tokenized_prompts).type(dtype)
+
+        self.register_buffer('token_prefix', embedding[:, :1, :])
+        self.register_buffer('token_suffix', embedding[:, 1 + n_ctx:, :])
+
+        self.n_cls = n_cls
+        self.n_ctx = n_ctx
+        self.tokenized_prompts = tokenized_prompts
+        self.name_lens = name_lens
+        self.class_token_position = args.ctp
+
+    def forward(self):
+        ctx = self.ctx
+        if ctx.dim() == 2:
+            ctx = ctx.unsqueeze(0).expand(self.n_cls, -1, -1)
+        prefix = self.token_prefix
+        suffix = self.token_suffix
+        if self.class_token_position == 'end':
+            prompts = torch.cat([prefix, ctx, suffix], dim=1)
+        elif self.class_token_position == 'middle':
+            half_n_ctx = self.n_ctx // 2
+            prompts = []
+            for i in range(self.n_cls):
+                name_len = self.name_lens[i]
+                prefix_i = prefix[i:i + 1, :, :]
+                class_i = suffix[i:i + 1, :name_len, :]
+                suffix_i = suffix[i:i + 1, name_len:, :]
+                ctx_i_half1 = ctx[i:i + 1, :half_n_ctx, :]
+                ctx_i_half2 = ctx[i:i + 1, half_n_ctx:, :]
+                prompts.append(torch.cat(
+                    [prefix_i, ctx_i_half1, class_i, ctx_i_half2, suffix_i], dim=1))
+            prompts = torch.cat(prompts, dim=0)
+        elif self.class_token_position == 'front':
+            prompts = []
+            for i in range(self.n_cls):
+                name_len = self.name_lens[i]
+                prefix_i = prefix[i:i + 1, :, :]
+                class_i = suffix[i:i + 1, :name_len, :]
+                suffix_i = suffix[i:i + 1, name_len:, :]
+                ctx_i = ctx[i:i + 1, :, :]
+                prompts.append(torch.cat([prefix_i, class_i, ctx_i, suffix_i], dim=1))
+            prompts = torch.cat(prompts, dim=0)
+        else:
+            raise ValueError(self.class_token_position)
+        return prompts
+
+
+class CustomCLIP(torch.nn.Module):
+    """Slim copy of coop_lora_trainer.py:CustomCLIP. Drops TCE / margin /
+    anchor_delta / sp_img / token_logits branches — we only need
+    prompt_learner + image_encoder + text_encoder for the post-hoc
+    classifier diagnosis."""
+
+    def __init__(self, args, classnames, clip_model):
+        super().__init__()
+        self.prompt_learner = PromptLearner(args, classnames, clip_model)
+        self.tokenized_prompts = self.prompt_learner.tokenized_prompts
+        self.image_encoder = clip_model.visual
+        self.text_encoder = TextEncoder(clip_model)
+        self.logit_scale = clip_model.logit_scale
+        self.dtype = clip_model.dtype
+        self.n_shot = args.n_shot
+
+    def forward(self, image, params, label=None):
+        with torch.amp.autocast(device_type='cuda', dtype=torch.float16):
+            prompts = self.prompt_learner()
+            tokenized_prompts = self.tokenized_prompts
+            text_features = self.text_encoder(prompts, tokenized_prompts, params)  # [K, 512]
+            image_features = self.image_encoder(image, params)
+
+        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+        text_features = text_features / text_features.norm(dim=-1, keepdim=True)
+        logit_scale = 4 if self.n_shot == 5 else 2
+        logits = logit_scale * image_features @ text_features.t()
+        return logits, image_features, text_features
+
+
 if __name__ == '__main__':
     args = parse_args()
     seeds = [int(s) for s in args.seeds.split(',')]
@@ -271,4 +494,64 @@ if __name__ == '__main__':
     print(f'  ep 0: active={ep["active_global_classes"]}  sp={len(ep["support_paths"])}  qry={len(ep["query_paths"])}')
     print(f'  sp_local range: {min(ep["support_labels_local"])}..{max(ep["support_labels_local"])}')
     print(f'  qry_local range: {min(ep["query_labels_local"])}..{max(ep["query_labels_local"])}')
-    print('[OK] Task 2 dryrun complete')
+    # Task 3 self-check: build model + apply LoRA + verify forward
+    print('-' * 40)
+    print('Task 3 dryrun: build CoOp model + apply LoRA (CPU, text-only)')
+    active = ep['active_global_classes']
+    classnames_active = [BUILTIN_CLASSNAMES[args.dataset][c] for c in active]
+    print(f'  active classnames (in order): {classnames_active}')
+    clip_model = load_clip_to_cpu(args.backbone)
+    print(f'  clip_model loaded: {type(clip_model).__name__}')
+    # Apply LoRA (BEFORE building CustomCLIP, so attn is wrapped)
+    from loralib.utils import apply_lora
+    lora_args = _LoraArgsProxy(args)
+    list_lora_layers = apply_lora(lora_args, clip_model)
+    print(f'  apply_lora: {len(list_lora_layers)} LoRA layers injected')
+    # LoRA: cast q/k/v/proj weights AND biases AND LoRA A/B matrices to fp16
+    # to match existing attn weights. The LoRA A/B are init as fp32 (nn.Linear
+    # default), and merge_lora_param() adds B@A * scaling (fp32) to weight (fp16).
+    # This must be done BEFORE any forward, since weight dtype is captured at
+    # init time. (MEMORY #62: use .data.half() not .type())
+    for layer in list_lora_layers:
+        for proj in (layer.q_proj, layer.k_proj, layer.v_proj, layer.proj):
+            proj.weight.data = proj.weight.data.half()
+            if proj.bias is not None:
+                proj.bias.data = proj.bias.data.half()
+        # Cast LoRA A/B matrices to fp16
+        for attr in ('w_lora_A', 'w_lora_B', 'q_lora_A', 'q_lora_B',
+                     'k_lora_A', 'k_lora_B', 'v_lora_A', 'v_lora_B',
+                     'o_lora_A', 'o_lora_B'):
+            if hasattr(layer, attr):
+                p = getattr(layer, attr)
+                if p is not None:
+                    p.data = p.data.half()
+    # Verify cast took effect
+    print(f'  q_proj[0].weight.dtype after cast: {list_lora_layers[0].q_proj.weight.dtype}')
+    if hasattr(list_lora_layers[0], 'w_lora_A'):
+        print(f'  w_lora_A.dtype after cast: {list_lora_layers[0].w_lora_A.dtype}')
+    model = CustomCLIP(args, classnames_active, clip_model)
+    print(f'  CustomCLIP built: prompt_learner.ctx={tuple(model.prompt_learner.ctx.shape)}')
+    print(f'  tokenized_prompts shape: {tuple(model.prompt_learner.tokenized_prompts.shape)}')
+    print(f'  n_shot: {model.n_shot}')
+    # Build params + populate visual keys
+    params = _Params()
+    _populate_visual_params(params, clip_model)
+    print(f'  params.aux_container keys (visual): {[k for k in params.aux_container.keys()]}')
+    # Verify forward path on text branch
+    if torch.cuda.is_available():
+        model = model.cuda()
+        params_local = _Params()
+        _populate_visual_params(params_local, clip_model)
+        with torch.no_grad():
+            prompts = model.prompt_learner()
+            text_features = model.text_encoder(prompts, model.prompt_learner.tokenized_prompts, params_local)
+        print(f'  text_features shape: {tuple(text_features.shape)}  norm: {text_features.norm(dim=-1).mean().item():.4f}')
+        # Also test image forward
+        with torch.no_grad():
+            zero_img = torch.zeros(1, 3, 224, 224).cuda()
+            logits, img_feat, txt_feat = model(zero_img, params_local)
+        print(f'  image forward (zeros): logits {tuple(logits.shape)}, img_feat {tuple(img_feat.shape)}, txt_feat {tuple(txt_feat.shape)}')
+        print(f'  img_feat norm: {img_feat.norm(dim=-1).item():.4f}, txt_feat norm: {txt_feat.norm(dim=-1).mean().item():.4f}')
+    else:
+        print('  [skip] no CUDA available; text/image forward not tested on CPU')
+    print('[OK] Task 3 dryrun complete')
