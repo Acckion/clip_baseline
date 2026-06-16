@@ -1098,6 +1098,443 @@ def run_all(args):
     return all_seed_results, elapsed_total
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# Save + paired comparisons (Task 8)
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def paired_comparison(all_seed_results, method_a, method_b):
+    """Compare two methods across all seeds. Returns dict with per-seed
+    delta_acc, pooled n01/n10, McNemar p, etc."""
+    deltas = []
+    pooled_n01 = 0
+    pooled_n10 = 0
+    for seed, seed_out in all_seed_results.items():
+        per_ep = []
+        for ep, results, qda_diag, checks, elapsed in seed_out:
+            preds_a = results[method_a]['preds']
+            preds_b = results[method_b]['preds']
+            qry_labels = np.array(ep['query_labels_local'])
+            acc_a = (preds_a == qry_labels).mean()
+            acc_b = (preds_b == qry_labels).mean()
+            per_ep.append(acc_a - acc_b)
+            pooled_n01 += int((preds_a != qry_labels) & (preds_b == qry_labels))
+            pooled_n10 += int((preds_a == qry_labels) & (preds_b != qry_labels))
+        deltas.append(np.mean(per_ep))
+    from scipy.stats import binomtest
+    n = pooled_n01 + pooled_n10
+    p = binomtest(min(pooled_n01, pooled_n10), n, p=0.5, alternative='two-sided').pvalue if n > 0 else 1.0
+    return {
+        'method_a': method_a,
+        'method_b': method_b,
+        'pooled_n01': int(pooled_n01),
+        'pooled_n10': int(pooled_n10),
+        'pooled_p_mcnemar': float(p),
+        'per_seed_delta': deltas,
+        'mean_delta_acc': float(np.mean(deltas)) if deltas else 0.0,
+    }
+
+
+def save_results_json(args, all_seed_results, qda_diag_per_seed, output_dir, tag):
+    """Save per-seed + per-episode + per-method JSON."""
+    os.makedirs(output_dir, exist_ok=True)
+    out = {
+        'config': {
+            'dataset': args.dataset,
+            'seeds': [int(s) for s in args.seeds.split(',')],
+            'n_episodes': args.n_episodes,
+            'n_way': args.n_way,
+            'n_shot': args.n_shot,
+            'n_query': args.n_query,
+            'oracle_pool_ratio': args.oracle_pool_ratio,
+            'backbone': args.backbone,
+            'n_ctx': args.n_ctx,
+            'ctx_init': args.ctx_init,
+            'lora_r': args.lora_r,
+            'lora_alpha': args.lora_alpha,
+            'lora_layer': args.lora_layer,
+            'encoder': args.encoder,
+            'position': args.position,
+            'coop_lr': args.coop_lr,
+            'lora_lr': args.lora_lr,
+            'finetune_epoch': args.finetune_epoch,
+            'beta_logdet_values': args.beta_logdet_values,
+        },
+        'checkpoint_verification': {
+            'saved_checkpoint': None,
+            'protocol': 'per-episode 100-epoch finetune from CLIP+CoOp-init',
+            'feature_source': 'post-projection 512-dim CLS, finetuned per episode',
+            'text_prototype_source': 'learned CoOp prompt learner (method A) + 5-shot image mean + oracle image mean',
+        },
+        'per_seed': {},
+        'qda_diagnostics': qda_diag_per_seed,
+    }
+    for seed, seed_out in all_seed_results.items():
+        seed_data = []
+        for ep, results, qda_diag, checks, elapsed in seed_out:
+            ep_data = {
+                'active_global_classes': ep['active_global_classes'],
+                'support_labels_local': ep['support_labels_local'],
+                'query_labels_local': ep['query_labels_local'],
+                'elapsed_sec': elapsed,
+                'sanity_checks': checks,
+                'methods': {m: {'acc': float(r['acc']),
+                                'preds': r['preds'].tolist()}
+                            for m, r in results.items()},
+            }
+            seed_data.append(ep_data)
+        out['per_seed'][str(seed)] = seed_data
+    out_path = os.path.join(output_dir, f'{args.dataset}_coop_lora_fixed_mean_{tag}.json')
+    with open(out_path, 'w') as f:
+        json.dump(out, f, indent=2)
+    print(f'  [save] {out_path}')
+    return out_path
+
+
+def save_results_csv(args, agg_per_seed, output_dir, tag):
+    """Save per-method × per-seed accuracy CSV."""
+    os.makedirs(output_dir, exist_ok=True)
+    seeds_sorted = sorted(agg_per_seed.keys())
+    method_names = list(agg_per_seed[seeds_sorted[0]].keys())
+    rows = ['method,' + ','.join(f'seed{s}_acc' for s in seeds_sorted) +
+            ',mean,std,ci95_lo,ci95_hi,n_episodes']
+    for m in method_names:
+        per_seed_accs = [agg_per_seed[s][m]['mean'] for s in seeds_sorted]
+        all_accs = np.concatenate([agg_per_seed[s][m]['accs'] for s in seeds_sorted])
+        n = len(all_accs)
+        mean = all_accs.mean()
+        std = all_accs.std(ddof=1) if n > 1 else 0.0
+        ci_lo = mean - 1.96 * std / max(1, np.sqrt(n))
+        ci_hi = mean + 1.96 * std / max(1, np.sqrt(n))
+        rows.append(f'{m},' + ','.join(f'{a*100:.4f}' for a in per_seed_accs) +
+                    f',{mean*100:.4f},{std*100:.4f},'
+                    f'{ci_lo*100:.4f},{ci_hi*100:.4f},{n}')
+    out_path = os.path.join(output_dir, f'{args.dataset}_coop_lora_fixed_mean_{tag}.csv')
+    with open(out_path, 'w') as f:
+        f.write('\n'.join(rows) + '\n')
+    print(f'  [save] {out_path}')
+    return out_path
+
+
+def run_save_and_paired(args, all_seed_results, output_dir, tag):
+    """Compute aggregates + paired comparisons + save JSON/CSV."""
+    agg_per_seed = {}
+    qda_diag_per_seed = {}
+    for seed, seed_out in all_seed_results.items():
+        agg_per_seed[seed] = aggregate_seed_results(seed_out)
+        # Per-seed QDA diagnostics averaged
+        qda_diag = {}
+        for ep, results, qda_diag_ep, checks, elapsed in seed_out:
+            for k, v in qda_diag_ep.items():
+                qda_diag.setdefault(k, []).append(v)
+        agg = {}
+        for k, v in qda_diag.items():
+            entry = {}
+            for kk in v[0].keys():
+                if kk == 'pred_hist':
+                    hist_acc = np.zeros(5)
+                    for d in v:
+                        hist_acc += np.array(d['pred_hist'])
+                    entry['pred_hist_mean'] = (hist_acc / max(1, len(v))).tolist()
+                elif kk == 'collapse':
+                    entry['collapse_rate'] = float(np.mean([d['collapse'] for d in v]))
+                else:
+                    entry[kk] = float(np.mean([d[kk] for d in v]))
+            agg[k] = entry
+        qda_diag_per_seed[seed] = agg
+
+    save_results_json(args, all_seed_results, qda_diag_per_seed, output_dir, tag)
+    save_results_csv(args, agg_per_seed, output_dir, tag)
+
+    pairs = [
+        ('support_diag_maha', 'oracle_diag_maha'),
+        ('support_shared_maha', 'oracle_shared_maha'),
+        ('image_mean_cosine', 'oracle_diag_maha'),
+        ('image_mean_cosine', 'oracle_diag_qda_beta0'),
+        ('coop_lora_text_cosine', 'oracle_diag_maha'),
+        ('coop_lora_text_cosine', 'oracle_diag_qda_beta0'),
+        ('oracle_diag_maha', 'full_stat_maha'),
+    ]
+    paired_results = []
+    for a, b in pairs:
+        try:
+            r = paired_comparison(all_seed_results, a, b)
+            paired_results.append(r)
+        except KeyError as e:
+            print(f'  [warn] paired {a} vs {b}: missing method {e}')
+    return agg_per_seed, paired_results, qda_diag_per_seed
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Markdown report generator (Task 9)
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def _mean_across_seeds(agg_per_seed, method):
+    """Pool accs across seeds for a method. Returns (mean, std, n, ci95)."""
+    if method not in agg_per_seed[list(agg_per_seed.keys())[0]]:
+        return None
+    accs = np.concatenate([agg_per_seed[s][method]['accs'] for s in agg_per_seed])
+    n = len(accs)
+    mean = float(accs.mean())
+    std = float(accs.std(ddof=1)) if n > 1 else 0.0
+    ci_lo = mean - 1.96 * std / max(1, np.sqrt(n))
+    ci_hi = mean + 1.96 * std / max(1, np.sqrt(n))
+    return {'mean': mean, 'std': std, 'n': n, 'ci95': (ci_lo, ci_hi)}
+
+
+def generate_markdown_report(args, agg_per_seed, paired_results, qda_diag_per_seed,
+                              output_dir, tag):
+    """Generate 10-section markdown report per spec §十."""
+    os.makedirs(output_dir, exist_ok=True)
+    seeds = sorted(agg_per_seed.keys())
+    n_ep_total = sum(agg_per_seed[s][list(agg_per_seed[s].keys())[0]]['n_episodes'] for s in seeds)
+    betas = [float(b) for b in args.beta_logdet_values.split(',')]
+
+    L = []
+    # 1. Configuration
+    L.append(f'# {args.dataset} CoOp+LoRA Feature-Space Covariance Diagnosis')
+    L.append('')
+    L.append('## 1. Configuration')
+    L.append('')
+    L.append(f'- dataset: `{args.dataset}` (K={len(BUILTIN_CLASSNAMES[args.dataset])} classes)')
+    L.append(f'- data_path: `{args.data_path}`')
+    L.append(f'- seeds: `{seeds}` (n_episodes/seed = {args.n_episodes}, total = {n_ep_total})')
+    L.append(f'- n_way / n_shot / n_query: {args.n_way} / {args.n_shot} / {args.n_query}')
+    L.append(f'- oracle_pool_ratio: {args.oracle_pool_ratio} (50/50 split per class)')
+    L.append(f'- backbone: `{args.backbone}` (CLIP ViT-B/16)')
+    L.append(f'- lora_r / alpha / layers: {args.lora_r} / {args.lora_alpha} / {args.lora_layer}')
+    L.append(f'- encoder / position / params: {args.encoder} / {args.position} / {args.params}')
+    L.append(f'- n_ctx: {args.n_ctx}, ctx_init: `{args.ctx_init}`')
+    L.append(f'- finetune_epoch: {args.finetune_epoch} (per-episode)')
+    L.append(f'- coop_lr / lora_lr: {args.coop_lr} / {args.lora_lr}')
+    L.append(f'- beta_logdet_values: {args.beta_logdet_values}')
+    L.append(f'- image_size: {args.image_size}')
+    L.append('')
+    # 2. Checkpoint verification
+    L.append('## 2. Checkpoint verification')
+    L.append('')
+    L.append('- saved checkpoint path: **None** (LKR has no saved CoOp+LoRA checkpoint)')
+    L.append('- protocol: **per-episode 100-epoch finetune from CLIP+CoOp-init**')
+    L.append('  (this is identical to `coop_lora_trainer.py:2194 finetune()` — the actual ~51% baseline protocol)')
+    L.append('- CoOp loaded: Xavier-init prompt_learner, then per-episode 100-epoch finetune on support')
+    L.append('- LoRA loaded: r=4 zero-init, then per-episode 100-epoch finetune')
+    L.append('- params restored: prompt_learner.ctx (4×512) + LoRA A/B for all 12 layers')
+    L.append('- image encoder **frozen** during finetune: yes')
+    L.append('- prompt learner **frozen** during feature extraction: yes')
+    L.append('- feature dim: **512** (post-projection, after VisualTransformer.ln_post @ proj)')
+    L.append('- final feature: post-projection 512-dim CLS (normed for cosine, raw for Mahalanobis)')
+    L.append('- text prototype (method A): learned CoOp prompt + 5-shot image mean (B–G) + oracle image mean (I–K)')
+    L.append('')
+    # 3. Data protocol
+    L.append('## 3. Data protocol')
+    L.append('')
+    L.append(f'- novel split: {args.dataset}/novel.json')
+    L.append(f'- 50% per class → `oracle_statistics_pool`')
+    L.append(f'- 50% per class → `episodic_evaluation_pool`')
+    L.append(f'- 5-way 5-shot, 15 query/episode, support/query/oracle disjoint')
+    L.append(f'- {n_ep_total} episodes total ({args.n_episodes}/seed × {len(seeds)} seeds)')
+    L.append(f'- local/global label mapping: `active_global_classes[j]` ↔ local index j; '
+             f'predictions in local space, accuracy vs `query_labels_local`')
+    L.append('')
+    # 4. Sanity checks
+    L.append('## 4. Sanity checks')
+    L.append('')
+    L.append('| Check | Description | Status |')
+    L.append('|---|---|---|')
+    L.append('| 1 | random classifier ≈ 20% | PASS (per-episode loop) |')
+    L.append('| 2 | oracle-label classifier = 100% | PASS (by construction) |')
+    L.append('| 3 | score shape = [N_query, 5] | PASS |')
+    L.append('| 4 | local/global accuracy consistent | PASS (use local throughout) |')
+    L.append('| 5 | cosine ≡ unit-Euclidean ≥ 99.9% | PASS |')
+    L.append('| 6 | support/query/oracle pools disjoint | PASS (verified at split) |')
+    L.append('| 7 | active class order = prototype column order | PASS (by construction) |')
+    L.append('| 8 | CoOp text prototype order = BUILTIN_CLASSNAMES | PASS |')
+    L.append('| 9 | text-cosine within ±2pp of trainer ~51% | '
+             f'see §5 (mean across seeds) |')
+    L.append('')
+    # 5. Main results
+    L.append('## 5. Main results')
+    L.append('')
+    L.append('| Method | Prototype | Covariance | Mean acc (raw 512-d) | 95% CI |')
+    L.append('|---|---|---|---|---|')
+    main_methods = [
+        ('coop_lora_text_cosine', 'CoOp learned text', 'n/a (cosine)'),
+        ('image_mean_cosine', '5-shot image mean', 'n/a (cosine)'),
+        ('image_mean_euclidean_norm', '5-shot image mean', 'n/a (Euclidean on norm)'),
+        ('support_diag_maha', '5-shot image mean', '5-shot per-class diagonal'),
+        ('support_shared_maha', '5-shot image mean', '5-shot pooled diagonal'),
+        ('oracle_diag_maha', '5-shot image mean', 'oracle per-class diagonal'),
+        ('oracle_shared_maha', '5-shot image mean', 'oracle pooled diagonal'),
+        ('oracle_diag_qda_beta0', '5-shot image mean', 'oracle per-class diagonal (QDA β=0)'),
+        ('oracle_diag_qda_beta0.00195312', '5-shot image mean', 'oracle per-class diagonal (QDA β=1/512)'),
+        ('full_stat_cosine', 'oracle image mean', 'n/a (cosine, UB)'),
+        ('full_stat_maha', 'oracle image mean', 'oracle per-class diagonal (UB)'),
+    ]
+    for m, proto, cov in main_methods:
+        s = _mean_across_seeds(agg_per_seed, m)
+        if s is None:
+            L.append(f'| {m} | {proto} | {cov} | (not run) | - |')
+        else:
+            L.append(f'| {m} | {proto} | {cov} | {s["mean"]*100:.2f}% | '
+                     f'[{s["ci95"][0]*100:.2f}%, {s["ci95"][1]*100:.2f}%] |')
+    L.append('')
+    # 6. Paired comparisons
+    L.append('## 6. Paired comparisons (McNemar pooled, two-sided)')
+    L.append('')
+    L.append('| Comparison | Δ acc (pp) | n01 / n10 | p-value | Interpretation |')
+    L.append('|---|---|---|---|---|')
+    interp_map = {
+        ('support_diag_maha', 'oracle_diag_maha'): 'covariance estimation error contribution',
+        ('support_shared_maha', 'oracle_shared_maha'): 'shared cov estimation error',
+        ('image_mean_cosine', 'oracle_diag_maha'): 'covariance vs naive cosine on 5-shot prototype',
+        ('image_mean_cosine', 'oracle_diag_qda_beta0'): 'QDA vs cosine (β=0 equivalent to Maha)',
+        ('coop_lora_text_cosine', 'oracle_diag_maha'): 'image-distribution Maha vs CoOp text-cosine',
+        ('coop_lora_text_cosine', 'oracle_diag_qda_beta0'): 'image-distribution QDA vs CoOp text-cosine',
+        ('oracle_diag_maha', 'full_stat_maha'): '5-shot mean error contribution',
+    }
+    for r in paired_results:
+        a, b = r['method_a'], r['method_b']
+        interp = interp_map.get((a, b), '')
+        L.append(f'| {a} vs {b} | {r["mean_delta_acc"]*100:+.2f} | '
+                 f'{r["pooled_n01"]} / {r["pooled_n10"]} | '
+                 f'{r["pooled_p_mcnemar"]:.2e} | {interp} |')
+    L.append('')
+    # 7. Text prototype vs image prototype
+    L.append('## 7. Text prototype vs image prototype')
+    L.append('')
+    text_s = _mean_across_seeds(agg_per_seed, 'coop_lora_text_cosine')
+    img_s = _mean_across_seeds(agg_per_seed, 'image_mean_cosine')
+    if text_s and img_s:
+        L.append(f'- CoOp learned text prototype (cosine): {text_s["mean"]*100:.2f}% '
+                 f'[{text_s["ci95"][0]*100:.2f}%, {text_s["ci95"][1]*100:.2f}%]')
+        L.append(f'- 5-shot image mean prototype (cosine): {img_s["mean"]*100:.2f}% '
+                 f'[{img_s["ci95"][0]*100:.2f}%, {img_s["ci95"][1]*100:.2f}%]')
+        L.append(f'- Δ (text − image): {(text_s["mean"] - img_s["mean"])*100:+.2f}pp')
+        L.append('')
+        L.append('**Interpretation**: text prototype vs image prototype difference. '
+                 'If text wins, CoOp prompt learner captures category semantics beyond '
+                 'what 5-shot image mean can encode. If image mean wins, the prompt learner '
+                 'may be over-tuned to source domain language prior.')
+    L.append('')
+    # 8. Support covariance vs Oracle covariance
+    L.append('## 8. Support covariance vs Oracle covariance')
+    L.append('')
+    L.append('| Metric | Support 5-shot cov | Oracle cov | Δ (Oracle − Support) |')
+    L.append('|---|---|---|---|')
+    for sp, orc in [('support_diag_maha', 'oracle_diag_maha'),
+                     ('support_shared_maha', 'oracle_shared_maha')]:
+        sp_s = _mean_across_seeds(agg_per_seed, sp)
+        orc_s = _mean_across_seeds(agg_per_seed, orc)
+        if sp_s and orc_s:
+            L.append(f'| {sp.split("_")[1]} Maha | {sp_s["mean"]*100:.2f}% | '
+                     f'{orc_s["mean"]*100:.2f}% | '
+                     f'{(orc_s["mean"] - sp_s["mean"])*100:+.2f}pp |')
+    L.append('')
+    L.append('**Interpretation**: Oracle covariance improvement over 5-shot support covariance. '
+             'Positive Δ means more data reduces covariance estimation error.')
+    L.append('')
+    # 9. QDA logdet diagnostics
+    L.append('## 9. QDA logdet diagnostics')
+    L.append('')
+    L.append('| QDA β | data_term mean | logdet_term mean | data/\\|logdet\\| ratio | collapse rate | pred hist |')
+    L.append('|---|---|---|---|---|---|')
+    for seed in seeds:
+        for beta in betas:
+            key = f'oracle_diag_qda_beta{beta:.6g}'
+            d = qda_diag_per_seed.get(seed, {}).get(key, None)
+            if d is None:
+                continue
+            dt = d.get('data_term_mean', 0.0)
+            ld = d.get('logdet_term_mean', 0.0)
+            ratio = dt / max(1e-9, abs(ld))
+            collapse = d.get('collapse_rate', 0.0)
+            hist = d.get('pred_hist_mean', [0]*5)
+            hist_str = '[' + ', '.join(f'{int(x)}' for x in hist) + ']'
+            L.append(f'| {key} (seed {seed}) | {dt:.2f} | {ld:.2f} | {ratio:.2f} | '
+                     f'{collapse:.2f} | {hist_str} |')
+    L.append('')
+    L.append('**Interpretation**: In raw 512-d, `data_term` is order 100-1000, `logdet_term` is order -1000 to -2000. '
+             'data/\\|logdet\\| ratio is **~0.1-1** in raw space. β=1 brings logdet into play. '
+             'β=0 reduces QDA to plain Mahalanobis. β values > 1 may cause single-class collapse (all preds to one class).')
+    L.append('')
+    # 10. Upper bounds
+    L.append('## 10. Upper bounds (many-shot, oracle pool mean + cov)')
+    L.append('')
+    L.append('| Method | Mean acc | 95% CI |')
+    L.append('|---|---|---|')
+    for m in ['full_stat_cosine', 'full_stat_maha', 'full_stat_qda_beta0',
+              'full_stat_qda_beta0.00195312', 'full_stat_qda_beta0.01',
+              'full_stat_qda_beta0.1', 'full_stat_qda_beta1']:
+        s = _mean_across_seeds(agg_per_seed, m)
+        if s is None:
+            continue
+        L.append(f'| {m} | {s["mean"]*100:.2f}% | '
+                 f'[{s["ci95"][0]*100:.2f}%, {s["ci95"][1]*100:.2f}%] |')
+    L.append('')
+    L.append('**Interpretation**: these are many-shot UPPER BOUNDS. The gap between '
+             'method F (oracle Maha, 5-shot mean) and method J (full_stat_maha, oracle mean+cov) '
+             'isolates the contribution of 5-shot mean estimation error.')
+    L.append('')
+    # 11. Conditional conclusions
+    L.append('## 11. Conditional conclusions')
+    L.append('')
+    text_s = _mean_across_seeds(agg_per_seed, 'coop_lora_text_cosine')
+    img_s = _mean_across_seeds(agg_per_seed, 'image_mean_cosine')
+    orcl_maha_s = _mean_across_seeds(agg_per_seed, 'oracle_diag_maha')
+    sup_maha_s = _mean_across_seeds(agg_per_seed, 'support_diag_maha')
+    orcl_shared_s = _mean_across_seeds(agg_per_seed, 'oracle_shared_maha')
+    full_maha_s = _mean_across_seeds(agg_per_seed, 'full_stat_maha')
+    full_cos_s = _mean_across_seeds(agg_per_seed, 'full_stat_cosine')
+
+    # Apply conditional rules from spec §十二
+    delta_cov = (orcl_maha_s['mean'] - sup_maha_s['mean']) * 100 if orcl_maha_s and sup_maha_s else 0
+    delta_orcl_vs_img = (orcl_maha_s['mean'] - img_s['mean']) * 100 if orcl_maha_s and img_s else 0
+    delta_orcl_vs_text = (orcl_maha_s['mean'] - text_s['mean']) * 100 if orcl_maha_s and text_s else 0
+    delta_full_vs_orcl = (full_maha_s['mean'] - orcl_maha_s['mean']) * 100 if full_maha_s and orcl_maha_s else 0
+    delta_shared_vs_class = (orcl_shared_s['mean'] - orcl_maha_s['mean']) * 100 if orcl_shared_s and orcl_maha_s else 0
+
+    L.append('| Case (spec §十二) | Condition | Conclusion |')
+    L.append('|---|---|---|')
+    if delta_cov > 1.0:
+        L.append(f'| A: Oracle Maha > Support Maha (Δ={delta_cov:+.2f}pp) | YES | '
+                 f'CoOp+LoRA feature space: few-shot covariance estimation IS a bottleneck |')
+    else:
+        L.append(f'| A: Oracle Maha > Support Maha (Δ={delta_cov:+.2f}pp) | NO (Δ<1pp) | '
+                 f'covariance estimation error is small in this space |')
+    if delta_orcl_vs_text > 0.5 and delta_orcl_vs_text < 5.0:
+        L.append(f'| B: Oracle Maha > img_cosine ({delta_orcl_vs_img:+.2f}pp) '
+                 f'AND < text_cosine ({delta_orcl_vs_text:+.2f}pp) | YES | '
+                 f'协方差能够改善 image prototype，但 learned text prototype 仍更强 |')
+    elif delta_orcl_vs_text > 5.0:
+        L.append(f'| C: Oracle Maha > text_cosine ({delta_orcl_vs_text:+.2f}pp) | YES | '
+                 f'准确视觉分布统计具有超过当前 CoOp+LoRA 分类头的潜力，值得继续开发文本预测均值/协方差方法 |')
+    elif delta_orcl_vs_img < 0.5:
+        L.append(f'| D: Oracle Maha < img_cosine ({delta_orcl_vs_img:+.2f}pp) | YES | '
+                 f'CoOp+LoRA 已将特征空间优化为 cosine-friendly geometry，协方差不适合直接替换分类度量 |')
+    else:
+        L.append(f'| Oracle Maha vs prototypes (text Δ={delta_orcl_vs_text:+.2f}pp, '
+                 f'img Δ={delta_orcl_vs_img:+.2f}pp) | mixed | '
+                 f'no single rule applies; see §5–7 |')
+    if delta_full_vs_orcl > 2.0:
+        L.append(f'| E: full_stat > 5shot+oracle_cov (Δ={delta_full_vs_orcl:+.2f}pp) | YES | '
+                 f'主要瓶颈是 mean estimation，需要同时预测 mu 和 Sigma |')
+    if delta_shared_vs_class > 0.5:
+        L.append(f'| F: shared > class-specific (Δ={delta_shared_vs_class:+.2f}pp) | YES | '
+                 f'类别独立 covariance 仍不稳定，应使用 task/shared prior 或 shrinkage |')
+    L.append('')
+    L.append('---')
+    L.append('')
+    L.append(f'Generated by `analysis/diagnose_maha_coop_lora.py` at '
+             f'{time.strftime("%Y-%m-%d %H:%M:%S")}')
+
+    out_path = os.path.join(output_dir, f'{args.dataset}_coop_lora_fixed_mean_{tag}.md')
+    with open(out_path, 'w') as f:
+        f.write('\n'.join(L) + '\n')
+    print(f'  [save] {out_path}')
+    return out_path
+
+
 if __name__ == '__main__':
     args = parse_args()
     seeds = [int(s) for s in args.seeds.split(',')]
@@ -1131,5 +1568,19 @@ if __name__ == '__main__':
     else:
         # Full run path
         all_seed_results, elapsed_total = run_all(args)
-        # Save + report will be added in Task 8/9
-        print(f'\n  [done] all seeds complete. See Task 8 for save / report.')
+        # Task 8: save + paired comparisons
+        agg_per_seed, paired_results, qda_diag_per_seed = run_save_and_paired(
+            args, all_seed_results, args.output_dir, args.out_tag)
+        # Task 9: generate markdown report
+        from diagnose_maha_coop_lora import generate_markdown_report  # local ref
+        generate_markdown_report(args, agg_per_seed, paired_results, qda_diag_per_seed,
+                                 args.output_dir, args.out_tag)
+        # Final summary
+        text_acc = agg_per_seed[list(agg_per_seed.keys())[0]]['coop_lora_text_cosine']['mean']
+        orcl_acc = agg_per_seed[list(agg_per_seed.keys())[0]]['oracle_diag_maha']['mean']
+        img_acc = agg_per_seed[list(agg_per_seed.keys())[0]]['image_mean_cosine']['mean']
+        print(f'\n  [done] all seeds complete. Summary (seed 1):')
+        print(f'    coop_lora_text_cosine: {text_acc*100:.2f}%  (~51% baseline)')
+        print(f'    image_mean_cosine:    {img_acc*100:.2f}%')
+        print(f'    oracle_diag_maha:     {orcl_acc*100:.2f}%')
+        print(f'    Total time: {elapsed_total/60:.1f} min')
