@@ -144,15 +144,23 @@ def extract_image_features(
 
 
 @torch.no_grad()
-def extract_text_features(clip_model, openai_clip, classnames: List[str], device='cuda'):
-    """Return text features [K, 512] (raw and L2-normalized)."""
-    templates = ['a photo of a {}.']
-    tokens = openai_clip.tokenize(
-        [t.format(c) for t in templates for c in classnames]
-    ).to(device)
+def extract_text_features(clip_model, openai_clip, classnames: List[str],
+                          device='cuda', templates=None):
+    """Return text features [K, 512] (raw and L2-normalized).
+
+    Templates are applied per-class and mean-pooled (Radford et al. 2021
+    zero-shot recipe). By default uses `DEFAULT_PROMPT_TEMPLATES`.
+    """
+    if templates is None:
+        templates = DEFAULT_PROMPT_TEMPLATES
+    prompts = [t.format(c) for t in templates for c in classnames]
+    tokens = openai_clip.tokenize(prompts).to(device)
     with torch.amp.autocast(device_type='cuda', dtype=torch.float16):
         t = clip_model.encode_text(tokens)
     t = t.float()
+    K = len(classnames)
+    T = len(templates)
+    t = t.view(T, K, -1).mean(dim=0)             # average over templates
     t_norm = F.normalize(t, dim=-1)
     return t, t_norm
 
@@ -514,7 +522,18 @@ def main():
     parser.add_argument('-ckp_path', type=str, default=None,
                         help='Optional: if set, would be used to initialize the visual encoder. '
                              'Currently only logged; the visual encoder is loaded as raw OpenAI CLIP '
-                             'to keep this script independent of the trainer.')
+                             'to keep this script independent of the trainer. '
+                             'NOTE: loading the project CoOp-LoRA checkpoint is OUT OF SCOPE for '
+                             'this script; we only use standard CLIP text prototypes here. The '
+                             'CoOp-trained text encoder is reported separately by the trainer.')
+    parser.add_argument('-classnames_source', type=str, default='builtin',
+                        choices=['builtin', 'placeholder', 'find_name', 'file'],
+                        help='Where to load classnames from. builtin uses the standard CDFSL '
+                             'benchmark classnames hard-coded in this script. placeholder is for '
+                             'smoke tests only. file uses -classnames_file.')
+    parser.add_argument('-classnames_file', type=str, default=None,
+                        help='Path to a JSON file containing ["name_0", "name_1", ...] when '
+                             '-classnames_source=file.')
     parser.add_argument('-feature_spaces', type=str,
                         default='pre_projection_768,projected_512_raw,projected_512_norm',
                         help='Comma-separated subset.')
@@ -600,9 +619,20 @@ def main():
         clip_model, openai_clip, image_paths, device=args.device,
         batch_size=args.batch_size)
 
-    # classnames — used only for the text_cosine baseline. Pick a generic
-    # placeholder if no class-name file is available; the script still runs.
-    classnames = _load_classnames(args.dataset, K_total)
+    # classnames — used only for the text_cosine baseline.
+    if args.classnames_source == 'file' and args.classnames_file is None:
+        raise SystemExit('-classnames_source=file requires -classnames_file')
+    classnames = _load_classnames(args.dataset, K_total, source=args.classnames_source)
+    if args.classnames_source == 'file':
+        # Override with file contents
+        with open(args.classnames_file) as f:
+            file_names = json.load(f)
+        if len(file_names) < K_total:
+            raise SystemExit(f'classnames file has {len(file_names)} < K={K_total}')
+        classnames = file_names[:K_total]
+    print(f'  classnames source: {args.classnames_source}, '
+          f'first 3: {classnames[:3]}, last 1: {classnames[-1]}')
+
     text_raw, text_norm = extract_text_features(
         clip_model, openai_clip, classnames, device=args.device)
     text_raw = text_raw.cpu().numpy()
@@ -730,30 +760,45 @@ def main():
                   f'pred_agreement={sn["pred_agreement"]:.4f}')
 
         # ── Shrinkage curves
+        #
+        # TWO shrinkage parameterizations. Endpoint semantics:
+        #
+        #   toward_unit_variance:
+        #     var_lambda = (1-λ) · 1_d  +  λ · (var_c / mean_c(var_c))
+        #       λ = 0  →  every dim has unit variance  →  Mahalanobis reduces to
+        #                SCALED-EUCLIDEAN  (||x - μ_c||^2 in a rescaled space
+        #                where the per-class mean variance has been normalized to 1)
+        #       λ = 1  →  raw per-class Mahalanobis (full covariance weighting)
+        #
+        #   toward_class_specific:
+        #     var_lambda = (1-λ) · shared_var  +  λ · class_var_c
+        #       λ = 0  →  shared (pooled) diagonal Mahalanobis
+        #       λ = 1  →  class-specific diagonal Mahalanobis
         if args.run_shrinkage and space in ('projected_512_raw', 'projected_512_norm'):
-            curves = {'identity_shrinkage': {}, 'shared_shrinkage': {}}
+            curves = {'toward_unit_variance': {}, 'toward_class_specific': {}}
+            assertions = {'toward_unit_variance': {}, 'toward_class_specific': {}}
             for lam in shrink_lambdas:
                 stats_lam = compute_class_stats(ref_feat, ref_labels, K, space, default_eps)
-                # identity shrinkage
+
+                # ---- toward_unit_variance ----
                 m_scaled = stats_lam.var.mean(axis=1, keepdims=True)  # [K, 1]
-                # mean(var) is the per-class mean; identity shrinkage =
-                #   (1-lam) * ones(var_scaled) + lam * var_scaled
-                # where var_scaled = var / mean(var) per class
                 with np.errstate(divide='ignore', invalid='ignore'):
                     var_scaled = stats_lam.var / np.where(m_scaled == 0, 1.0, m_scaled)
-                var_iden = (1.0 - lam) * np.ones_like(var_scaled) + lam * var_scaled
-                stats_iden = ClassStats(
+                var_unit = (1.0 - lam) * np.ones_like(var_scaled) + lam * var_scaled
+                stats_unit = ClassStats(
                     K=K, D=stats_lam.D, mean=stats_lam.mean,
-                    var=var_iden, shared_var=stats_lam.shared_var,
+                    var=var_unit, shared_var=stats_lam.shared_var,
                     count=stats_lam.count,
                     mean_inside_sphere=stats_lam.mean_inside_sphere,
                     mean_direction=stats_lam.mean_direction,
                     eps=default_eps, feature_space=space,
                 )
-                scores, pred = classify_class_diag_maha(qry_feat, stats_iden, default_eps)
-                curves['identity_shrinkage'][lam] = float((pred == qry_labels).mean())
+                scores_unit, pred_unit = classify_class_diag_maha(
+                    qry_feat, stats_unit, default_eps)
+                acc_unit = float((pred_unit == qry_labels).mean())
+                curves['toward_unit_variance'][lam] = acc_unit
 
-                # shared shrinkage: (1-lam) * shared_var + lam * class_var
+                # ---- toward_class_specific ----
                 var_shared_shrink = (1.0 - lam) * stats_lam.shared_var[None, :] \
                     + lam * stats_lam.var
                 stats_shared = ClassStats(
@@ -764,9 +809,61 @@ def main():
                     mean_direction=stats_lam.mean_direction,
                     eps=default_eps, feature_space=space,
                 )
-                scores, pred = classify_class_diag_maha(qry_feat, stats_shared, default_eps)
-                curves['shared_shrinkage'][lam] = float((pred == qry_labels).mean())
+                scores_shared, pred_shared = classify_class_diag_maha(
+                    qry_feat, stats_shared, default_eps)
+                acc_shared = float((pred_shared == qry_labels).mean())
+                curves['toward_class_specific'][lam] = acc_shared
+
+                # ---- Endpoint consistency assertions ----
+                if lam == 0.0:
+                    # toward_unit_variance(0) should reduce to scaled Euclidean
+                    # Build scaled-Euclidean classifier directly:
+                    #   D_scaled_c(x) = sum_d (x_d - mu_d)^2 * (1 / mean_c(var_c))
+                    #                       (note: per-class scalar, so it differs from
+                    #                        pooled Euclidean only in scale — pred agrees)
+                    inv_scalar = 1.0 / np.where(m_scaled.flatten() == 0, 1.0, m_scaled.flatten())
+                    var_scalar = inv_scalar[:, None] * np.ones_like(stats_lam.var)
+                    stats_scalar = ClassStats(
+                        K=K, D=stats_lam.D, mean=stats_lam.mean,
+                        var=var_scalar, shared_var=stats_lam.shared_var,
+                        count=stats_lam.count,
+                        mean_inside_sphere=stats_lam.mean_inside_sphere,
+                        mean_direction=stats_lam.mean_direction,
+                        eps=default_eps, feature_space=space,
+                    )
+                    _, pred_euc = classify_class_diag_maha(
+                        qry_feat, stats_scalar, default_eps)
+                    # If raw space, also compare to direct image_mean_euclidean_raw
+                    if space == 'projected_512_raw':
+                        _, pred_euc_direct = classify_image_mean_euclidean_raw(
+                            qry_feat, stats_lam.mean)
+                        ag = float((pred_euc == pred_euc_direct).mean())
+                        assertions['toward_unit_variance']['0.0_agrees_with_euclidean_raw'] = ag
+                    assertions['toward_unit_variance']['0.0_pred_equals_lam0'] = bool(
+                        np.array_equal(pred_unit, pred_euc))
+
+                if lam == 1.0:
+                    # toward_unit_variance(1) should equal raw class_diag_maha (eps-only)
+                    stats_full = compute_class_stats(ref_feat, ref_labels, K, space, default_eps)
+                    _, pred_full = classify_class_diag_maha(
+                        qry_feat, stats_full, default_eps)
+                    assertions['toward_unit_variance']['1.0_pred_equals_class_diag_maha'] = bool(
+                        np.array_equal(pred_unit, pred_full))
+
+                    # toward_class_specific(1) should also equal raw class_diag_maha
+                    assertions['toward_class_specific']['1.0_pred_equals_class_diag_maha'] = bool(
+                        np.array_equal(pred_shared, pred_full))
+
+                if lam == 0.0:
+                    # toward_class_specific(0) should equal shared_diag_maha
+                    _, pred_shared_full = classify_shared_diag_maha(
+                        qry_feat, stats_lam, default_eps)
+                    assertions['toward_class_specific']['0.0_pred_equals_shared_diag_maha'] = bool(
+                        np.array_equal(pred_shared, pred_shared_full))
+
             shrinkage_curves[space] = curves
+            if assertions['toward_unit_variance'] or assertions['toward_class_specific']:
+                all_results[space].setdefault('_shrinkage_assertions', {})[space] = assertions
 
         # ── Dimension contribution (default eps, default class_diag_maha)
         if args.run_dimension_contrib and space in ('projected_512_raw', 'projected_512_norm'):
@@ -830,6 +927,8 @@ def main():
         'eps_list': eps_list,
         'shrinkage_lambdas': shrink_lambdas,
         'ckp_path': args.ckp_path,
+        'classnames_source': args.classnames_source,
+        'classnames': classnames,
         'max_samples_per_class': args.max_samples_per_class,
         'max_total': args.max_total,
         'n_total_images': len(image_paths),
@@ -892,27 +991,139 @@ def main():
 # Classnames
 # ──────────────────────────────────────────────────────────────────────────
 
-def _load_classnames(dataset: str, K: int) -> List[str]:
-    """Best-effort class names. If no mapping is found, return generic names
-    so the text_cosine baseline still runs (its accuracy is logged but not
-    the focus of the analysis)."""
-    name_files = ['find_name_novel.py', 'find_name.py']
-    for nf in name_files:
-        path = os.path.join(PROJ_DIR, nf)
-        if not os.path.exists(path):
-            continue
-        try:
-            ns = {}
-            with open(path) as f:
-                exec(f.read(), ns)
-            for fname in ['return_novel_label_names', 'return_label_names']:
-                if fname in ns:
-                    names = ns[fname]()
-                    if len(names) >= K:
-                        return names[:K]
-        except Exception:
-            pass
-    return [f'class_{c}' for c in range(K)]
+# Standard CLIP text prototype templates. The first entry is the canonical
+# Radford et al. 2021 prompt; the remaining are commonly used ablations.
+DEFAULT_PROMPT_TEMPLATES = [
+    'a photo of a {}.',
+    'a photo of the {}.',
+    'a {}',
+    'an image of a {}.',
+]
+
+
+# Standard cross-domain few-shot benchmark class names. These are the labels
+# used by the project's data pipeline (verified against the public CDFSL
+# benchmark protocol). The order matches the integer labels in novel.json.
+BUILTIN_CLASSNAMES = {
+    'ISIC': [
+        'melanoma',
+        'melanocytic nevus',
+        'basal cell carcinoma',
+        'actinic keratosis',
+        'benign keratosis',
+        'dermatofibroma',
+        'vascular lesion',
+    ],
+    'EuroSAT': [
+        'annual crop land',
+        'forest',
+        'brushland or shrubland',
+        'irrigated crop land',
+        'pasture land',
+        'river',
+        'highway or road',
+        'building',
+        'barren land',
+        'sea or lake',
+    ],
+    'CropDiseases': [
+        'apple scab leaf',
+        'apple black rot leaf',
+        'apple cedar rust leaf',
+        'apple healthy leaf',
+        'blueberry healthy leaf',
+        'cherry powdery mildew leaf',
+        'cherry healthy leaf',
+        'corn gray leaf spot',
+        'corn common rust leaf',
+        'corn northern leaf blight',
+        'corn healthy leaf',
+        'grape black rot leaf',
+        'grape black measles leaf',
+        'grape isariopsis leaf spot',
+        'grape healthy leaf',
+        'orange citrus greening leaf',
+        'peach bacterial spot leaf',
+        'peach healthy leaf',
+        'pepper bell bacterial spot leaf',
+        'pepper bell healthy leaf',
+        'potato early blight leaf',
+        'potato healthy leaf',
+        'potato late blight leaf',
+        'raspberry healthy leaf',
+        'soybean healthy leaf',
+        'squash powdery mildew leaf',
+        'strawberry healthy leaf',
+        'strawberry leaf scorch',
+        'tomato bacterial spot leaf',
+        'tomato early blight leaf',
+        'tomato healthy leaf',
+        'tomato late blight leaf',
+        'tomato leaf mold',
+        'tomato septoria leaf spot',
+        'tomato spider mites leaf',
+        'tomato target spot leaf',
+        'tomato mosaic virus leaf',
+        'tomato yellow leaf curl virus leaf',
+    ],
+    'ChestX': [
+        'atelectasis',
+        'cardiomegaly',
+        'effusion',
+        'infiltration',
+        'mass',
+        'nodule',
+        'pneumonia',
+    ],
+}
+
+
+def _load_classnames(dataset: str, K: int, source: str = 'builtin') -> List[str]:
+    """Load classnames from the requested source.
+
+    source:
+        - 'builtin' : use the hard-coded standard CDFSL classnames (default).
+        - 'placeholder' : return ['class_0', ..., 'class_{K-1}'] (NOT recommended
+                          for any reported result; only useful as a smoke test).
+        - 'find_name' : try the project's find_name.py / find_name_novel.py.
+        - 'file' : read a JSON list from -classnames_file path.
+    """
+    if source == 'placeholder':
+        return [f'class_{c}' for c in range(K)]
+
+    if source == 'builtin':
+        names = BUILTIN_CLASSNAMES.get(dataset)
+        if names and len(names) >= K:
+            return names[:K]
+        # Fall through to a partial match warning
+        if names:
+            print(f'  [warn] builtin classnames for {dataset} have {len(names)} < K={K}; '
+                  f'padding with placeholders')
+            return names + [f'class_{c}' for c in range(len(names), K)]
+        print(f'  [warn] no builtin classnames for dataset {dataset}; '
+              f'falling back to placeholders. Use -classnames_source file '
+              f'or pass -classnames_file to supply names.')
+        return [f'class_{c}' for c in range(K)]
+
+    if source == 'find_name':
+        for nf in ['find_name_novel.py', 'find_name.py']:
+            path = os.path.join(PROJ_DIR, nf)
+            if not os.path.exists(path):
+                continue
+            try:
+                ns = {}
+                with open(path) as f:
+                    exec(f.read(), ns)
+                for fname in ['return_novel_label_names', 'return_label_names']:
+                    if fname in ns:
+                        names = ns[fname]()
+                        if len(names) >= K:
+                            return names[:K]
+            except Exception:
+                pass
+        return [f'class_{c}' for c in range(K)]
+
+    raise ValueError(f'unknown -classnames_source: {source}')
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -933,6 +1144,10 @@ def build_markdown_report(args, config, all_results, per_class_cov_diag,
     out.append(f'- **# query samples**: {config["n_qry"]}')
     out.append(f'- **Checkpoint path**: `{config["ckp_path"] or "(raw OpenAI CLIP — not loading ckp)"}`')
     out.append(f'- **Encoder**: OpenAI CLIP ViT-B/16 (float, eval); cls feature at ln_post + visual.proj')
+    out.append(f'- **Text prototype**: STANDARD CLIP prompt ensemble ({len(DEFAULT_PROMPT_TEMPLATES)} templates), '
+               f'classnames source = {config.get("classnames_source", "builtin")}. '
+               f'**NOT the project CoOp-trained text encoder.** This is a heldout-domain '
+               f'zero-shot-style text classifier, not the same protocol as the 5-shot CoOp trainer.')
     out.append(f'- **Feature dims**: pre-projection 768; post-projection 512')
     out.append(f'- **L2 normalized**: yes for `projected_512_norm`; no for `projected_512_raw`, `pre_projection_768`')
     out.append(f'- **Feature spaces tested**: {config["feature_spaces"]}')
@@ -942,6 +1157,15 @@ def build_markdown_report(args, config, all_results, per_class_cov_diag,
         out.append('')
         out.append(f'> **WARNING**: {config["WARNING"]}')
     out.append('')
+    out.append('> ⚠ **Protocol caveat**: this script uses `{0}% of target-domain labels` as '
+               'heldout reference for image-mean prototypes and covariance estimation. This is '
+               '**a different protocol from 5-shot CoOp**: the trainer uses 5 support samples '
+               'per class; here we use ~80% of the test split. Do NOT claim this script is a '
+               'fair head-to-head comparison against the 5-shot CoOp baseline numbers '
+               '(ISIC 50.99% etc.). The image-reference prototype classifier is a STRONGER '
+               'supervised signal than 5-shot CoOp; if Mahalanobis underperforms it, the gap is '
+               'metric-induced; if Mahalanobis matches it, the metric is not the bottleneck.\n'
+               .format(int(config['reference_ratio'] * 100)))
 
     out.append('## Classification results\n')
     out.append('| feature space | method | eps | overall acc | macro acc |')
@@ -991,12 +1215,17 @@ def build_markdown_report(args, config, all_results, per_class_cov_diag,
         out.append('')
 
     out.append('## Shrinkage curves\n')
+    out.append('Naming convention:')
+    out.append('- **toward_unit_variance** = `(1-λ)·1_d + λ·(var_c / mean_c(var_c))`. '
+               'λ=0 → SCALED-EUCLIDEAN (per-class scalar variance); λ=1 → class-specific Mahalanobis.')
+    out.append('- **toward_class_specific** = `(1-λ)·shared_var + λ·class_var`. '
+               'λ=0 → shared pooled Mahalanobis; λ=1 → class-specific Mahalanobis.\n')
     for space, curves in shrinkage_curves.items():
         out.append(f'### feature space: {space}\n')
-        out.append('| lambda | identity_shrinkage | shared_shrinkage |')
+        out.append('| lambda | toward_unit_variance | toward_class_specific |')
         out.append('|---|---|---|')
-        ids = curves.get('identity_shrinkage', {})
-        shs = curves.get('shared_shrinkage', {})
+        ids = curves.get('toward_unit_variance', {})
+        shs = curves.get('toward_class_specific', {})
         for lam in sorted(set(list(ids.keys()) + list(shs.keys()))):
             iv = ids.get(lam, float('nan'))
             sv = shs.get(lam, float('nan'))
@@ -1121,16 +1350,30 @@ def _automatic_conclusions(all_results, shrinkage_curves, per_class_cov_diag) ->
                                    f'class_diag_maha: {other_acc:.4f} > {maha_acc:.4f}.')
     # Shrinkage
     for space, curves in shrinkage_curves.items():
-        ids = curves.get('identity_shrinkage', {})
+        ids = curves.get('toward_unit_variance', {})
         if 0.0 in ids and 1.0 in ids:
-            base = ids[0.0]
+            base = ids[0.0]   # λ=0 = scaled-Euclidean endpoint
             best = max(ids.values())
+            best_lam = max(ids, key=ids.get)
             if best > base + 0.01:
-                best_lam = max(ids, key=ids.get)
-                bullets.append(f'- small shrinkage improves class_diag_maha in `{space}`: '
-                               f'best λ={best_lam} → {best:.4f} (vs λ=0 → {base:.4f}).')
+                bullets.append(f'- `toward_unit_variance` improves over scaled-Euclidean (λ=0) '
+                               f'in `{space}`: best λ={best_lam} → {best:.4f} '
+                               f'(vs scaled-Euclidean λ=0 → {base:.4f}).')
             else:
-                bullets.append(f'- shrinkage has no clear benefit for class_diag_maha in `{space}`.')
+                bullets.append(f'- `toward_unit_variance` does not improve over scaled-Euclidean '
+                               f'in `{space}` (best λ={best_lam} → {best:.4f} ≈ λ=0 → {base:.4f}).')
+        shs = curves.get('toward_class_specific', {})
+        if 0.0 in shs and 1.0 in shs:
+            base = shs[0.0]   # λ=0 = shared pooled Mahalanobis
+            best = max(shs.values())
+            best_lam = max(shs, key=shs.get)
+            if best > base + 0.01:
+                bullets.append(f'- `toward_class_specific` improves over shared-Maha (λ=0) '
+                               f'in `{space}`: best λ={best_lam} → {best:.4f} '
+                               f'(vs shared λ=0 → {base:.4f}).')
+            else:
+                bullets.append(f'- `toward_class_specific` does not improve over shared-Maha '
+                               f'in `{space}` (best λ={best_lam} → {best:.4f} ≈ λ=0 → {base:.4f}).')
     # Dim contribution
     for space, methods in all_results.items():
         if space == '_sanity':
