@@ -317,3 +317,11 @@ wait
 | margin-test, margin-test-v2 | 已被 margin-test-clean 取代 | git tag `archive/margin-test-20260520`、`archive/margin-test-v2-20260520` | — |
 
 **还原指引**：在 `clip-baseline-backup/` 中可找到所有删除前的状态（创建于 2026-06-18）。被移动到 `analysis/_archive/` 的 trainer 仍可单独跑。归档 tag 可用 `git branch <name> archive/<tag-name>` 重建分支。
+
+### coop_lora_trainer.py 还原（2026-06-18）
+
+`margin-test-clean` 分支上的 `coop_lora_trainer.py` 包含 7 处未解决的合并冲突标记（line 446/2215/2466/2667/2833/3214/3456），源自 2026-06-15 commit `cdc3b74`。冲突把 747 行 main 干净 baseline 与 2945 行 margin-test-clean 实验诊断代码（margin_mahalanobis、top4_da、CLS+patch mean、rw_cpac、TCE）分开了。
+
+**本次决定**：恢复 `main` 的 747 行干净版本（commit `ae53d0e` 之后追加一个 commit）。理由：AGENTS.md §3.1 规定不改 baseline；2945 行的诊断代码价值已由 `analysis/` 下的脚本覆盖。
+
+**rw_cpac.py / margin_sharpen.py 源文件丢失**：`coop_lora_trainer.py` 中 import 这两个模块，但 `.py` 源文件从未被 commit。仅 `clip-baseline-backup/__pycache__/rw_cpac.cpython-{39,310}.pyc` 和 `margin_sharpen.cpython-{39,310}.pyc` 残留（uncompyle6/decompyle3 都无法反编译 Python 3.9+ 的 pyc）。`output/rw_cpac/` 和 `output/margin_sharpen/` 下的 CSV 是仅有的参考。**计划以后重新实现**。
