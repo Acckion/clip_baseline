@@ -71,7 +71,6 @@ ssh lkr@LKR 'cd /media/data2/fbh/clip-baseline && /media/data1/miniconda3/envs/l
 ├── tir_module.py                 # TIR 模块定义
 ├── network_train_coop_lora.py    # 源域（miniImagenet）预训练入口
 ├── network_test_coop_lora.py     # 另一种测试入口（一次性 extract feature 后评测，目前未使用）
-├── options.py                    # 通用参数（旧）
 ├── options/                      # 各 trainer 专用的 argparse
 │   ├── options_coop_lora.py          # 测试/微调参数 ⭐
 │   ├── options_source_train_coop_lora.py  # 源域训练参数
@@ -99,8 +98,6 @@ ssh lkr@LKR 'cd /media/data2/fbh/clip-baseline && /media/data1/miniconda3/envs/l
 ├── find_name.py / find_name_novel.py   # miniImagenet 类别名
 ├── imagenet_class_index.json     # 1000 类 ImageNet 标签
 ├── utils.py / lora_utils.py / optimizer.py
-├── batch_multiprocess_run.py     # 旧版：4 GPU 批量跑超参扫描
-├── dist_compare_not.py           # 旧对比脚本
 ├── TIR_DEV_GUIDE.md              # ⭐ TIR 开发的 step-by-step 指南
 ├── paper.txt                     # TIR 论文原文
 └── 实验记录_2026-05-18.md        # 服务器上的实验日志（仅 LKR 上有）
@@ -242,7 +239,7 @@ wait
 | 跑消融实验 | 改 `tir_layers` / `tir_alpha` / `tir_beta` 即可，不用动代码 |
 | 调 logit_scale | `coop_lora_trainer.py:353`（`logit_scale = 4 if n_shot == 5 else 2`） |
 | 加载预训练 checkpoint | `-ckp_path` 参数；非 None 时会从 `state` dict 加载（注意 key 前缀） |
-| 查"easy tokens / sink tokens"概念 | `paper.txt` + `dist_compare_not.py` 中的可视化分析 |
+| 查"easy tokens / sink tokens"概念 | `paper.txt` 中的可视化分析 |
 
 ---
 
@@ -288,6 +285,15 @@ wait
 - ChestX（25.01%）和 ISIC（50.99%）是主要突破点
 - TIR 对"easy tokens / sink tokens"的抑制对**复杂背景 / 多目标**场景帮助更大
 
+### Fisher 协方差校准 Margin（2026-06-16，NO-GO）
+- **方法**：per-class-pair Fisher directional margin M_ab = ‖μ_a − μ_b‖ / √(u^T (Σ_a + Σ_b) u)
+- **离线诊断**（ISIC 20 ep，Oracle 协方差）：D1=−0.149, **D2=0.394（反相关）**, D3=0.000, D5=0.889 → 1/4 pass → NO-GO
+- **D2 历史 bug**（22:00 发现）：原版 `y_true=-errs` 永远 ≤0 导致 pos 永远为空 → AUC 永远 0.5；修复后真实值 0.394
+- **Phase 2 仍执行**（用户坚持）：ISIC 100 ep × 50 iter，S3=48.48%, S4=48.53%，均比 baseline 50.99% 低 ~2.5pp
+- **诊断脚本**：`analysis/diagnose_fisher_calibrated_margin.py`（可复用）
+- **报告**：`analysis/fisher_calibrated_diag/ISIC_seed1_ep20_epoch100.{json,md}` + `VERDICT.md`
+- **结论**：M_ab 方向反转（越大越难分），与 `oracle_margin_conclusion.md` (2026-06-16) 一致
+
 ---
 
 ## 10. 修改前的 3 问
@@ -298,3 +304,16 @@ wait
 3. 这个修改能不能在小数据集（如 EuroSAT）上快速验证？**不能 → 先设计一个冒烟测试**
 
 实验为本，代码为辅；不清楚先看 `paper.txt` 和 `TIR_DEV_GUIDE.md`。
+
+---
+
+## 11. 已结案实验（archived 2026-06-18）
+
+| 实验 | 结论 | 归档位置 | 报告 |
+|------|------|---------|------|
+| Fisher calibrated margin | NO-GO | `analysis/_archive/2026-06-16-fisher-no-go/` | `analysis/oracle_margin_conclusion.md`、`analysis/fisher_calibrated_diag/ISIC_seed1_ep20_epoch100.md` |
+| codex/competitive-token-v2..v10 | 9 个分支已超 1 个月 | git tag `archive/codex-competitive-token-snapshot-20260519` | — |
+| codex/cls-patch-analysis, codex/new-attempts | 1 个月前实验 | git tag `archive/codex-cls-patch-analysis-20260518`、`archive/codex-new-attempts-20260519` | — |
+| margin-test, margin-test-v2 | 已被 margin-test-clean 取代 | git tag `archive/margin-test-20260520`、`archive/margin-test-v2-20260520` | — |
+
+**还原指引**：在 `clip-baseline-backup/` 中可找到所有删除前的状态（创建于 2026-06-18）。被移动到 `analysis/_archive/` 的 trainer 仍可单独跑。归档 tag 可用 `git branch <name> archive/<tag-name>` 重建分支。

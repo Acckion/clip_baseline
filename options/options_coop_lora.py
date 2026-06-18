@@ -60,8 +60,8 @@ def parse_args(script):
     parser.add_argument('-visual_attn_drop_rate', default=0.0, type=float)#0.2
     parser.add_argument('-text_attn_drop_rate', default=0.0, type=float)#0.1
 
-    parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank', 'margin_rank_v2', 'margin_tier', 'competition', 'consistency', 'margin_mahalanobis'],
-                        help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression), margin_rank_v2 (rank-based margin), margin_tier (percentile-based tiered scoring), competition (gap * structure metric), consistency (cross-sample class-profile alignment), margin_mahalanobis (covariance-aware patch margin, requires -tir_oracle_stats)')
+    parser.add_argument('-score_mode', type=str, default='sum', choices=['sum', 'margin', 'margin_rank', 'margin_rank_v2', 'margin_tier', 'competition', 'consistency', 'margin_mahalanobis', 'margin_fisher_calib', 'margin_fisher_add'],
+                        help='Token scoring method: sum (paper), margin (pos-maxneg), margin_rank (ranking+neg suppression), margin_rank_v2 (rank-based margin), margin_tier (percentile-based tiered scoring), competition (gap * structure metric), consistency (cross-sample class-profile alignment), margin_mahalanobis (covariance-aware patch margin, requires -tir_oracle_stats), margin_fisher_calib (cosine * softplus(g(M_ab))), margin_fisher_add ((1-a) cosine + a zscore(M_ab))')
     parser.add_argument('-tir_high_ratio', default=0.33, type=float,
                         help='High-tier token ratio for margin_tier mode (default: 0.33)')
     parser.add_argument('-tir_low_ratio', default=0.33, type=float,
@@ -262,6 +262,16 @@ def parse_args(script):
                         help='per-image margin normalization applied before softmax weighting')
     parser.add_argument('--tir_diag_topk', default=0, type=int,
                         help='if >0, restrict patch-cov stats to top-k patches per image by CLS affinity')
+
+    ### Fisher directional margin calibration (margin_fisher_calib / margin_fisher_add) ###
+    parser.add_argument('--fisher_M0', default=1.5, type=float,
+                        help='Anchor M for g(M) = softplus((M-M0)/tau) / softplus(M0/tau). '
+                             'Only used when score_mode=margin_fisher_calib.')
+    parser.add_argument('--fisher_tau_M', default=0.5, type=float,
+                        help='Temperature for g(M). Only used when score_mode=margin_fisher_calib.')
+    parser.add_argument('--fisher_alpha', default=0.3, type=float,
+                        help='Linear fusion weight for S4: m_final = (1-a) m_cos + a zscore(M_ab). '
+                             'Only used when score_mode=margin_fisher_add.')
 
     return parser.parse_args()
 

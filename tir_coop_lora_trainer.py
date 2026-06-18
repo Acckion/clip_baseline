@@ -45,7 +45,8 @@ class TIRModule(nn.Module):
     def __init__(self, visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
                  inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1,
                  high_ratio=0.33, low_ratio=0.33, tier_scale=1.0, weight_map='linear',
-                 competition_metric='dominant', consistency_mode='alone', consistency_alpha=0.5):
+                 competition_metric='dominant', consistency_mode='alone', consistency_alpha=0.5,
+                 fisher_M0=1.5, fisher_tau_M=0.5, fisher_alpha=0.3):
         super().__init__()
         self.alpha = alpha
         self.beta = beta
@@ -62,6 +63,10 @@ class TIRModule(nn.Module):
         self.competition_metric = competition_metric
         self.consistency_mode = consistency_mode
         self.consistency_alpha = consistency_alpha
+        # Fisher directional margin calibration (margin_fisher_calib / margin_fisher_add)
+        self.fisher_M0 = fisher_M0
+        self.fisher_tau_M = fisher_tau_M
+        self.fisher_alpha = fisher_alpha
         self.proj = nn.Linear(visual_dim, text_dim)
         self.ln = nn.LayerNorm(visual_dim)
 
@@ -281,6 +286,118 @@ class TIRModule(nn.Module):
                     else:
                         weights = torch.ones_like(m)
                     w = weights
+
+            weights = w.to(margin_scores.dtype)
+
+        elif self.score_mode in ('margin_fisher_calib', 'margin_fisher_add'):
+            # Fisher directional margin: per class-pair (a, b) scalar
+            #   M_ab = ||mu_a - mu_b|| / sqrt(u^T (Sigma_a + Sigma_b) u + eps)
+            # where u = (mu_a - mu_b) / ||mu_a - mu_b||.
+            # This scalar M_ab is then used to CALIBRATE the cosine margin m_cos:
+            #   S3 (margin_fisher_calib): m_final = m_cos * g(M_ab)
+            #   S4 (margin_fisher_add):   m_final = (1 - alpha) m_cos + alpha zscore(M_ab)
+            #
+            # Requires class_stats in params.aux_container (same as margin_mahalanobis).
+            # Falls back to plain cosine margin if class_stats is missing.
+
+            class_stats = params.aux_container.get('tir_class_stats', None) if (params is not None and hasattr(params, 'aux_container')) else None
+            if class_stats is not None and 'tir_active_class_indices' in params.aux_container:
+                active_idx = params.aux_container['tir_active_class_indices']
+                if active_idx is not None and class_stats['class_mean'].shape[0] != len(active_idx):
+                    class_stats = {
+                        'class_mean': class_stats['class_mean'][active_idx],
+                        'class_cov_diag': class_stats['class_cov_diag'][active_idx],
+                        'shared_cov_diag': class_stats['shared_cov_diag'],
+                        'epsilon': class_stats['epsilon'],
+                        'cov_type': class_stats['cov_type'],
+                    }
+
+            # top-1/top-2 class index per patch (same as the 'margin' mode)
+            top1_cls = similarity.argmax(dim=-1)                   # [B, M]
+            mask_top1 = F.one_hot(top1_cls, K).bool()              # [B, M, K]
+            sim_masked = similarity.masked_fill(mask_top1, -1e4)
+            top2_cls = sim_masked.argmax(dim=-1)                   # [B, M]
+
+            # Plain cosine margin (m_cos)
+            s1 = torch.gather(similarity, 2, top1_cls.unsqueeze(-1)).squeeze(-1)
+            s2 = torch.gather(similarity, 2, top2_cls.unsqueeze(-1)).squeeze(-1)
+            raw_margin = s1 - s2
+            margin_scores = raw_margin / self.temperature
+            m = margin_scores.float()
+
+            if class_stats is None:
+                # Fallback: pure cosine margin, no Fisher
+                pass
+            else:
+                mu_c = class_stats['class_mean']                    # [K, D]
+                var_c = class_stats['class_cov_diag']               # [K, D]
+                eps = class_stats.get('epsilon', 1e-4)
+                K_local = mu_c.shape[0]
+
+                # Compute M_ab on the pre-projection patch feature space
+                # (mu_c, var_c are from trainer's compute_oracle_class_stats_*,
+                #  which operates in the TIR pre-projection visual_dim=768 space).
+                mu_c_f = mu_c.float()
+                var_c_f = var_c.float()
+                diff = mu_c_f.unsqueeze(0) - mu_c_f.unsqueeze(1)    # [K, K, D]
+                dist_norm = torch.norm(diff, dim=-1)                # [K, K]
+                u = diff / (dist_norm.unsqueeze(-1) + 1e-6)
+                v_ab = (u ** 2 * (var_c_f.unsqueeze(0) + var_c_f.unsqueeze(1))).sum(dim=-1)  # [K, K]
+                M_ab = (dist_norm / torch.sqrt(v_ab + 1e-6)).clamp(min=0.0, max=10.0)  # [K, K]
+
+                # Gather M_ab per patch position
+                M_per_patch = M_ab[top1_cls, top2_cls]              # [B, M]
+                M_per_patch = M_per_patch.float()
+
+                if self.score_mode == 'margin_fisher_calib':
+                    # Multiplicative calibration: m_final = m_cos * g(M_ab)
+                    M0 = self.fisher_M0
+                    tau_M = self.fisher_tau_M
+                    sp_a = F.softplus(torch.tensor(M0 / tau_M, dtype=torch.float32,
+                                                    device=M_per_patch.device))
+                    sp_m = F.softplus((M_per_patch - M0) / tau_M)
+                    g_M = sp_m / (sp_a + 1e-8)                     # (0, ~1+small]
+                    margin_scores = (raw_margin * g_M) / self.temperature
+                    m = margin_scores.float()
+                else:  # 'margin_fisher_add'
+                    # Linear fusion with episode-internal z-score
+                    alpha = self.fisher_alpha
+                    M_mu = M_per_patch.mean()
+                    M_sd = M_per_patch.std()
+                    if M_sd < 1e-12:
+                        M_z = torch.zeros_like(M_per_patch)
+                    else:
+                        M_z = (M_per_patch - M_mu) / M_sd
+                    margin_scores = ((1.0 - alpha) * raw_margin + alpha * M_z) / self.temperature
+                    m = margin_scores.float()
+
+            # Reuse the same weight_map logic as 'margin' mode
+            if self.weight_map == 'sigmoid':
+                w = 1 + self.beta * (1 - 2 * torch.sigmoid((m - self.alpha) / self.temperature))
+            elif self.weight_map == 'softplus':
+                sp_a = F.softplus(torch.tensor(self.alpha, dtype=torch.float32, device=m.device))
+                raw = sp_a - F.softplus(m)
+                w = 1 + self.beta * raw / (sp_a + 1e-8)
+            elif self.weight_map == 'relu_norm':
+                raw = F.relu(self.alpha - m)
+                w = 1 + self.beta * raw / (raw.max() + 1e-8)
+            elif self.weight_map == 'exp_norm':
+                raw = torch.exp(-(m - self.alpha) / self.temperature)
+                w = 1 + self.beta * raw / (raw.mean() + 1e-8)
+            else:
+                weights = torch.ones(B, M, dtype=m.dtype, device=visual_tokens.device)
+                mask = m > 0
+                if self.inhibit and self.enhance:
+                    weights[mask] = 1 - self.beta * (m[mask] - self.alpha)
+                elif self.inhibit and not self.enhance:
+                    weights[mask] = 1 - self.beta * m[mask]
+                elif not self.inhibit and self.enhance:
+                    weights = torch.where(mask,
+                                          1 + self.beta * (self.alpha - m),
+                                          torch.ones_like(m))
+                else:
+                    weights = torch.ones_like(m)
+                w = weights
 
             weights = w.to(margin_scores.dtype)
 
@@ -828,7 +945,8 @@ class TIRVisionTransformer(nn.Module):
     def __init__(self, base_visual, tir_layers=[8, 10], visual_dim=768, text_dim=512, alpha=3.0, beta=0.5, topk_ratio=0.3,
                  inhibit=True, enhance=True, score_mode='sum', temperature=1.0, topk_neg_k=1,
                  high_ratio=0.33, low_ratio=0.33, tier_scale=1.0, weight_map='linear',
-                 competition_metric='dominant', consistency_mode='alone', consistency_alpha=0.5):
+                 competition_metric='dominant', consistency_mode='alone', consistency_alpha=0.5,
+                 fisher_M0=1.5, fisher_tau_M=0.5, fisher_alpha=0.3):
         super().__init__()
         self.base_visual = base_visual
         self.tir_layers = tir_layers
@@ -851,7 +969,10 @@ class TIRVisionTransformer(nn.Module):
                 weight_map=weight_map,
                 competition_metric=competition_metric,
                 consistency_mode=consistency_mode,
-                consistency_alpha=consistency_alpha
+                consistency_alpha=consistency_alpha,
+                fisher_M0=fisher_M0,
+                fisher_tau_M=fisher_tau_M,
+                fisher_alpha=fisher_alpha,
             )
         self.visual_dim = visual_dim
         self.text_dim = text_dim
@@ -1176,7 +1297,10 @@ class CustomCLIP(nn.Module):  # CLIP
             weight_map=args.tir_weight_map if hasattr(args, 'tir_weight_map') else 'linear',
             competition_metric=args.tir_competition_metric if hasattr(args, 'tir_competition_metric') else 'dominant',
             consistency_mode=args.tir_consistency_mode if hasattr(args, 'tir_consistency_mode') else 'alone',
-            consistency_alpha=args.tir_consistency_alpha if hasattr(args, 'tir_consistency_alpha') else 0.5
+            consistency_alpha=args.tir_consistency_alpha if hasattr(args, 'tir_consistency_alpha') else 0.5,
+            fisher_M0=args.fisher_M0 if hasattr(args, 'fisher_M0') else 1.5,
+            fisher_tau_M=args.fisher_tau_M if hasattr(args, 'fisher_tau_M') else 0.5,
+            fisher_alpha=args.fisher_alpha if hasattr(args, 'fisher_alpha') else 0.3,
         )
         self.text_encoder = TextEncoder(clip_model, params)
         self.logit_scale = clip_model.logit_scale
@@ -1582,8 +1706,8 @@ def finetune(args, dataset):
 
 #print(F.softplus(tir_coop_lora_model.text_encoder.alphas) / F.softplus(tir_coop_lora_model.text_encoder.alphas).sum()); exit()
 
-        # === Pre-compute Oracle class stats for margin_mahalanobis mode ===
-        if args.score_mode == 'margin_mahalanobis':
+        # === Pre-compute Oracle class stats for margin_mahalanobis / fisher modes ===
+        if args.score_mode in ('margin_mahalanobis', 'margin_fisher_calib', 'margin_fisher_add'):
             use_all = getattr(args, 'tir_oracle_use_all_samples', False)
             cache_key = 'tir_oracle_all_stats_cached'
             if use_all and cache_key in params.aux_container:
