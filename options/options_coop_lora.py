@@ -26,7 +26,7 @@ def parse_args(script):
     parser.add_argument('-alpha', default=8, type=int, help='scaling (see LoRA paper)')
     parser.add_argument('-dropout_rate', default=0.25, type=float, help='dropout rate applied before the LoRA module') 
     
-    parser.add_argument('-base_lr', default=2e-4, type=float)   
+    parser.add_argument('-base_lr', default=2e-4, type=float)
     parser.add_argument('-lora_lr', default=2e-4, type=float)
     parser.add_argument('-coop_lr', default=2e-3, type=float)
     parser.add_argument('-seed', default=1, type=int)
@@ -34,6 +34,9 @@ def parse_args(script):
     parser.add_argument('-save_lora', default=False, type=bool)
     parser.add_argument('-filename', default="clip-lora", type=str)
     parser.add_argument('-lora_type', type=str, default='linear')
+    parser.add_argument('-logit_scale', type=float, default=None,
+                        help='Override the hardcoded logit_scale (default 4 for 5-shot, 2 for 1-shot). '
+                             'Paper Eq.1 uses τ=0.01 → 1/τ=100; pass -logit_scale 100 to match.')
     # parser.add_argument('-ctx_init', default="a photo of a ", type=str)
 
     parser.add_argument('-aux_param', default=0.0, type=float)   #7

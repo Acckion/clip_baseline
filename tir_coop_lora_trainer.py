@@ -1398,7 +1398,10 @@ class CustomCLIP(nn.Module):  # CLIP
 
         #img_tokens = image_features[:, 1:, :]; cls_tokens = image_features[:, 0, :]
         #logit_scale = self.logit_scale.exp()
-        logit_scale = 4 if params.n_shot == 5 else 2
+        if getattr(params, 'logit_scale', None) is not None:
+            logit_scale = params.logit_scale
+        else:
+            logit_scale = 4 if params.n_shot == 5 else 2
 
         logits = logit_scale * image_features @ text_features.t()
         '''
