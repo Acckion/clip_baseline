@@ -1,0 +1,67 @@
+% CVPR 2026 Paper Template; see https://github.com/cvpr-org/author-kit
+
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+%%%%%%%%% PAPER TYPE  - PLEASE UPDATE FOR FINAL VERSION
+% \usepackage{cvpr}              % To produce the CAMERA-READY version
+\usepackage{cvpr}
+
+%\usepackage[review]{cvpr}      % To produce the REVIEW version
+% \usepackage[pagenumbers]{cvpr} % To force page numbers, e.g. for an arXiv version
+
+% Import additional packages in the preamble file, before hyperref
+\input{preamble}
+
+% It is strongly recommended to use hyperref, especially for the review version.
+% hyperref with option pagebackref eases the reviewers' job.
+% Please disable hyperref *only* if you encounter grave issues, 
+% e.g. with the file validation for the camera-ready version.
+%
+% If you comment hyperref and then uncomment it, you should delete *.aux before re-running LaTeX.
+% (Or just hit 'q' on the first LaTeX run, let it finish, and you should be clear).
+\definecolor{cvprblue}{rgb}{0.21,0.49,0.74}
+\usepackage[pagebackref,breaklinks,colorlinks,allcolors=cvprblue]{hyperref}
+\usepackage[misc]{ifsym}
+%%%%%%%%% PAPER ID  - PLEASE UPDATE
+\def\paperID{} %2987 *** Enter the Paper ID here
+\def\confName{CVPR}
+\def\confYear{2026}
+
+%%%%%%%%% TITLE - PLEASE UPDATE
+\title{Addressing Exacerbated Attention Sink for\\ Source-Free Cross-Domain Few-Shot Learning}
+
+%%%%%%%%% AUTHORS - PLEASE UPDATE
+\author{Shuai Yi, Yixiong Zou\textsuperscript{\Letter}, Yuhua Li\textsuperscript{\Letter}, Ruixuan Li\textsuperscript{\Letter}\\ Huazhong University of Science and Technology\\
+	{\tt\small \{yishuai, yixiongz, idcliyuhua, rxli\}@hust.edu.cn}}
+% For a paper whose authors are all at the same institution,
+% omit the following lines up until the closing ``}''.
+% Additional authors and addresses can be added with ``\and'',
+% just like the second author.
+% To save space, use either the email address or home page, not both
+
+
+
+
+\begin{document}
+\maketitle
+\input{ys_section/ys0_0_abstract_yxz}    
+\input{ys_section/ys0_1_intro_yxz}
+\input{ys_section/ys0_2_analysis_and_interpretation_yxz}
+\input{ys_section/ys0_3_method}
+\input{ys_section/ys0_4_experiment}
+\input{ys_section/ys0_5_relatedwork}
+\input{ys_section/ys0_6_conclusion}
+\input{ys_section/ys0_7_others}
+%\clearpage
+%\input{ys_section/ys0_suppl}
+%\clearpage
+{    \small
+    \bibliographystyle{ieeenat_fullname}
+    \bibliography{main}
+}
+\clearpage
+\input{ys_section/ys0_suppl}
+% WARNING: do not forget to delete the supplementary pages from your submission 
+% \input{sec/X_suppl}
+
+\end{document}

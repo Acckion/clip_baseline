@@ -1,0 +1,87 @@
+
+
+\vspace{-0.1cm}
+\section{Experiments}
+\label{sec:exp}
+\vspace{-0.1cm}
+
+\subsection{Experimental Settings}
+\textbf{Datasets.} Based on established benchmarks in Cross-Domain Few-Shot Learning~\cite{fu2021meta,sun2021explanation,fu2023styleadv}, we evaluate our method on four challenging target domains: CropDiseases~\cite{34699834fa624a3bbc2fae48eb151339}, EuroSAT~\cite{helber2019eurosat}, ISIC2018~\cite{codella2019skin}, and ChestX~\cite{Wang_2017}. These datasets span diverse domains (agriculture, remote sensing, and medical imaging), presenting significant domain shifts from general-source datasets.
+
+\vspace{0.1cm}
+\noindent\textbf{Implementation Details.} We adopt the CLIP (ViT-B/16) model as our backbone and perform direct fine-tuning on the target domains without using any source data. We set k = 0.3 and temper ratio = 0.5, and we apply our method in layer 8 and layer 10. Models are trained for 100 epochs,  Following standard practice~\cite{zanella2024low}, we employ data augmentation on support samples during each training episode.
+Evaluation is conducted under the 1-shot and 5-shot settings. We report the mean classification accuracy over 800 repeated trials for 1-shot and 400 trials for 5-shot learning to ensure statistical reliability.
+\begin{table}[t]
+	%\scriptsize
+	\begin{center}
+    \caption{Ablation study on the 5-way 5-shot task.}\vspace{-0.3cm}
+		%\vspace{-0.2cm}
+		\resizebox{0.48\textwidth}{!}{
+			\begin{tabular}{lcccccc}
+				\toprule
+				Inhibit&Enhance & CropDisease & EuroSAT & ISIC2018 & ChestX & Ave. \\
+				\midrule
+				- & - &96.21 & 92.52 & 51.10& 24.13 & 65.99 \\
+				
+				  $\checkmark$ & -& 97.21& 93.26& 55.00 & 25.15 &  67.66\\
+				
+				 -&$\checkmark$ &97.24  & 92.99 & 53.72& 24.98 & 67.23  \\
+                 
+				 $\checkmark$&$\checkmark$ & \textbf{97.42} & \textbf{93.49} & \textbf{56.73} & \textbf{26.12} & \textbf{68.44} \\
+				\bottomrule
+		\end{tabular}}\vspace{-0.5cm}
+    \label{tab:ablation}
+    \end{center}
+\end{table}
+\subsection{Comparison with State-of-the-Art Works}
+We conduct comprehensive comparisons with a wide range of representative CDFSL methods~\cite{fu2023styleadv,zou2024flatten,ma2024reconstruction,zoucloser,zouattention,yi2025revisiting,yi2025random,yazdanpanah2022visual,xu2024enhancing,xu2024step} under various experimental settings, including different backbones, the use of source domain data, and whether fine-tuning is applied on the target domain. As shown in Tab.~\ref{tab:sotas}, our method consistently achieves top average performance across both 1-shot and 5-shot settings, outperforming all current state-of-the-art works.  These results validate that our method not only enhances discriminative learning but also generalizes robustly across diverse target domains and fine-tuning scenarios. 
+\vspace{-0.1cm}
+\subsection{Ablation Study}
+\vspace{-0.1cm}
+We conduct ablation experiments to validate the contribution of each module in our method, which consists of two core components: one that suppresses sink tokens and another that enhances discriminative token learning. Using CLIP-LoRA-Vision as the baseline, we progressively integrate each module and evaluate under the 5-way 5-shot setting across four CDFSL benchmarks. As summarized in Tab.~\ref{tab:ablation}, both modules individually improve performance, with the suppression mechanism effectively reducing interference from trivial patterns and the enhancement module promoting semantically discriminative learning. When combined, the full model achieves the highest accuracy across all datasets, demonstrating that jointly inhibiting sink tokens and reinforcing discriminative features leads to more robust cross-modal classification performance in cross-domain few-shot scenarios.
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=0.95\columnwidth]{final_cka.pdf}
+    \vspace{-0.3cm}
+	\caption{ Comparison of CKA similarities across four testing scenarios, showing method shifts the learning of sink tokens to discriminative tokens. Detailed analysis reveals that after applying our method, ``Sum=5'' (sink) tokens no longer primarily carry domain information, while ``Sum=1'' (discriminative) tokens begin to absorb more domain-specific characteristics.}\vspace{-0.2cm}
+	\label{fig:final_cka}
+\end{figure}
+
+
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=1.0\columnwidth]{more_visual.jpg}
+    \vspace{-0.7cm}
+	\caption{ Standard fine-tuned models consistently show identical attended tokens, while our models can attend to different discriminative tokens in the image for different classes.}\vspace{-0.3cm}
+	\label{fig:more_visual}
+\end{figure}
+
+\subsection{Shifting the learning from sink tokens to discriminative tokens}
+\subsubsection{Quantitative Study}
+We conduct Centered Kernel Alignment (CKA) analysis to validate that our method shifts the learning from sink tokens to discriminative tokens in a quantitative way. As shown in Fig.~\ref{fig:final_cka}, we compare four experimental settings: after fine-tuning by our methods, in the evaluation phase: (1) applying our method for testing; (2) using standard testing; (3) masking ``Sum=5'' sink tokens during testing; and (4) enhancing ``Sum=1'' discriminative tokens during testing.
+
+The results reveal a significant redistribution of domain information roles: when masking ``Sum=5'' sink tokens after fine-tuning with our method, the decreased CKA similarity indicates increased domain-specific information, demonstrating that these original sink tokens no longer serve as primary carriers of domain information. Conversely, when enhancing ``Sum=1'' discriminative tokens, the reduced CKA similarity reveals that these tokens begin to absorb more domain information, confirming our method shifts the learning from sink tokens to discriminative tokens.
+%Compared to standard testing, masking ``Sum=5'' tokens after our method training causes other tokens to take over the role of domain information carriers, confirming that our approach effectively transforms the model's mechanism for domain adaptation.
+\vspace{-0.1cm}
+\subsubsection{Qualitative Study}
+\vspace{-0.1cm}
+We provide visualization results comparing attention patterns across different settings in Fig.~\ref{fig:more_visual}. 
+We can see that the standard fine-tuned model consistently shows identical attended tokens, indicating a severe attention sink problem. In contrast, our model learns to focus on class-specific discriminative regions while accurately identifying image areas most relevant to the correct categories, resulting in more precise and semantically meaningful attention alignment that contributes to improved classification performance.
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=1.0\columnwidth]{hyper.pdf}
+    \vspace{-0.6cm}
+	\caption{ (a) The results show that inserting our method after deeper blocks (particularly after the 8th block) yields optimal performance, validating our analysis that semantic discrimination and attention sink predominantly occur in deeper network stages where complex patterns emerge. (b) Performance variation with different top-k ratios, showing optimal results at 0.3 and performance degradation beyond 0.5, confirming that focusing on the top 30\% most class-sensitive tokens provides the best balance between capturing discriminative patterns and avoiding non-discriminative noise.}\vspace{-0.3cm}
+	\label{fig:hyper}
+\end{figure}
+\vspace{-0.1cm}
+\subsubsection{Sensitivity Study of Hyper-parameters}
+\vspace{-0.1cm}
+We conduct a comprehensive analysis of the hyperparameters in our method as presented in Fig.~\ref{fig:hyper}. The results demonstrate that our approach achieves optimal performance with properly configured parameters while providing valuable insights into the model's behavior.
+
+(1) \textbf{Insertion Position of Our Method.} As shown in Fig.~\ref{fig:hyper}a, we evaluate the performance impact when inserting our method at different transformer blocks. The results reveal that applying our method in deep blocks (after 7th block onward) consistently improves performance, with the optimal position being after the 8th block. This finding aligns with our previous analysis that shallow layers primarily capture low-level features with weak semantic awareness, while deeper layers develop more complex semantic patterns. The attention sink phenomenon becomes most pronounced in these deeper layers where complex patterns emerge, making our intervention most effective at this stage. Applying our method too early (before 4th block) shows limited benefits, confirming that semantic discrimination primarily occurs in deeper network stages.
+
+(2) \textbf{Selection of Top-k Ratio.} Fig.~\ref{fig:hyper}b illustrates the sensitivity of performance to the top-k ratio for identifying sink and discriminative tokens. The results show that performance improves as the ratio increases from 0.1 to 0.3, plateaus between 0.3-0.4, and begins to degrade beyond 0.5. The optimal ratio of 0.3 indicates that focusing on the top 30\% most class-sensitive tokens provides the best balance between capturing hard patterns and avoiding interference from sink tokens. The performance degradation at higher ratios (e.g., 0.5) suggests that including excessive tokens introduces noise from other patterns, exacerbating the attention sink problem. This validates our design choice to selectively target the most critical tokens rather than employing a broad-brush approach.

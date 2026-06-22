@@ -1,0 +1,241 @@
+\clearpage
+\setcounter{page}{1}
+\maketitlesupplementary
+
+
+\section{Detailed Dataset Description}
+\label{sec:Detailed Dataset Description}
+
+\begin{figure}[h]
+\vspace{-0.5cm}
+	\centering	\includegraphics[width=1.0\columnwidth]{source.pdf}
+    \vspace{-0.5cm}
+	\caption{Representative samples from the source-domain \textit{mini}ImageNet dataset.}%\vspace{-0.2cm}
+	\label{fig:source}
+\end{figure}
+
+
+
+\textbf{\textit{mini}ImageNet}~\cite{Vinyals2016Matching} is a widely adopted benchmark in meta-learning and few-shot learning, comprising a curated subset of the original ImageNet~\cite{deng2009imagenet} dataset. The dataset contains 60,000 color images distributed across 100 object categories, with each category consisting of 600 samples of size $84\times84$ pixels. As illustrated in Fig.~\ref{fig:source}, \textit{mini}ImageNet encompasses diverse real-world scenes with varying contextual elements, including both human-centric scenarios and natural environments. 
+
+\textbf{CropDiseases}~\cite{34699834fa624a3bbc2fae48eb151339} provides a specialized agricultural dataset for plant disease recognition, containing 43,456 high-resolution images across 38 disease categories. The dataset exhibits huge domain shift from natural images, featuring detailed close-ups of infected and healthy plant specimens with high intra-class similarity.
+
+\textbf{EuroSAT}~\cite{helber2019eurosat} offers a remote sensing benchmark for land use classification, comprising 27,000 satellite images categorized into 10 distinct land cover types. The aerial perspective and absence of conventional photographic distortions create substantial domain gap from natural image datasets.
+
+\begin{figure}[h]
+	\centering
+   \includegraphics[width=1.0\columnwidth]{target.pdf}
+    \vspace{-0.4cm}
+	\caption{Sample images from the four target-domain benchmarks: CropDiseases (agricultural), EuroSAT (remote sensing), ISIC2018 (dermatological), and ChestX (medical imaging).}%\vspace{-0.4cm}
+	\label{fig:target}
+\end{figure}
+
+
+
+\textbf{ISIC2018}~\cite{codella2019skin} constitutes a medical imaging dataset for dermatological analysis, containing 10,015 dermoscopic images across 7 skin lesion categories. The clinical nature and specialized visual patterns represent huge domain shift from conventional natural images.
+
+\textbf{ChestX}~\cite{Wang_2017} provides a medical radiology dataset of 25,847 chest X-ray images distributed across 7 thoracic conditions. This dataset exhibits the most substantial domain gap due to its monochromatic medical imaging modality, anatomical focus, and absence of natural scene characteristics.
+
+As depicted in Fig.~\ref{fig:target}, these four target domains: agricultural, remote sensing, dermatological, and medical radiology, which collectively represent challenging cross-domain scenarios with progressively increasing domain shifts from the source domain.
+
+
+
+
+%\vspace{-0.1cm}
+\section{Detailed Descriptions of the CKA}
+
+
+
+Following established practices in domain similarity measurement~\cite{oh2022understanding,kornblith2019similarity}, we employ Centered Kernel Alignment (CKA) to quantitatively assess the similarity between feature representations across different domains. CKA is a robust statistical method specifically designed to compare high-dimensional representations learned by neural networks, with particular strength in analyzing cross-domain feature relationships.
+
+The CKA methodology operates through the following computational process. Given two sets of feature representations $X \in \mathbb{R}^{n \times d}$ and $Y \in \mathbb{R}^{n \times d}$ extracted from different domains, we first compute their Gram matrices:
+\begin{equation}
+K = XX^\top, \quad L = YY^\top
+\end{equation}
+
+These matrices capture the inner product relationships between all pairs of samples within their respective feature spaces. To eliminate the influence of data means and ensure proper alignment, we center the Gram matrices using:
+\begin{align}
+K_c &= HKH \\
+L_c &= HLH
+\end{align}
+where $H = I_n - \frac{1}{n}\mathbf{1}_n\mathbf{1}_n^\top$ denotes the centering matrix, $I_n$ is the identity matrix, and $\mathbf{1}_n$ represents a vector of ones. The final CKA similarity is then computed as:
+\begin{equation}
+\text{CKA}(X,Y) = \frac{\text{vec}(K_c) \cdot \text{vec}(L_c)}{\|\text{vec}(K_c)\| \|\text{vec}(L_c)\|} = \frac{\text{Tr}(K_c L_c)}{\sqrt{\text{Tr}(K_c^2)\text{Tr}(L_c^2)}}
+\end{equation}
+
+This normalized metric quantifies the similarity between the relational structures encoded in the two feature sets, with values ranging from 0 (completely dissimilar) to 1 (identical relationships).
+
+In our work, we leverage CKA to measure domain distance between source and target datasets following~\cite{davari2022reliability}. Given a pre-trained backbone network, we extract features from image batches sampled from different domains and compute CKA similarity after aligning the channel dimensions. The interpretation follows established conventions~\cite{kim2023stability}: higher CKA values indicate greater domain similarity and consequently less domain-specific information in the representations, while lower values suggest stronger domain shift and more domain-characteristic features. This approach provides crucial insights into the model's generalization capabilities and domain adaptation characteristics across diverse data distributions.
+
+\begin{figure*}[!p]
+	\centering
+\includegraphics[width=1.7\columnwidth]{all_layer_norm.pdf}
+    \vspace{-0.8cm}
+	\caption{At shallow layers, both source and target domain models show similar attention distributions with weak semantic awareness. At deep layers, the source domain model develops specialized attention to discriminative tokens (“Sum=1”), while the target domain fine-tuned model shifts toward non-discriminative tokens (“Sum=5”) with higher norms, demonstrating that fine-tuning, instead of merely cross-domain transfer, serves as the primary driver of attention sink exacerbation.}\vspace{-0.4cm}
+	\label{fig:all_layer_norm}
+\end{figure*}
+%\vspace{-0.3cm}
+\section{More Experiments}
+
+
+
+
+\subsection{Norm distribution of different sum numbers from layer 0 to layer 11}
+We provide comprehensive layer-wise analyses of token norm distributions across all transformer layers (0 to 11) in Fig.\ref{fig:all_layer_norm}. The complete visualization across all layers offers deeper insights into the evolution of semantic awareness and attention patterns throughout the network architecture.
+
+As systematically illustrated in the Fig.\ref{fig:all_layer_norm}, several key patterns emerge across the layer hierarchy:
+
+(1) \textbf{Early Layers (0-4)}: Both source and target domains exhibit similar norm distributions regardless of sum scores, confirming that shallow layers primarily process low-level features with minimal semantic discrimination. The uniform distribution across all token types demonstrates the model's initial lack of class-specific awareness in these foundational layers.
+
+(2) \textbf{Middle Layers (5-7)}: A gradual divergence begins to emerge between source and target domains. In the source domain, we observe the initial development of differential norm patterns, with "Sum=1" tokens starting to receive slightly elevated attention. Conversely, target domains maintain relatively flat distributions, indicating stalled development of discriminative patterns due to domain shift.
+
+(3) \textbf{Deep Layers (8-11)}: The critical divergence becomes most pronounced in these final layers. Source domain models exhibit strong specialization, with "Sum=1" discriminative tokens receiving substantially higher norms than other token types. This pattern reflects successful development of class-specific attention mechanisms. In contrast, target domain models show two distinct trajectories: pre-trained models maintain weak discrimination, while fine-tuned models develop inverted patterns with "Sum=5" sink tokens dominating the norm distribution.
+
+The complete layer progression provides compelling evidence for our core thesis: the attention sink exacerbation stems from fine-tuning's impact on deep layer transformations rather than cross-domain transfer alone. While domain shift prevents the natural emergence of discriminative patterns, it is the fine-tuning process that actively drives the model toward non-discriminative sink tokens as an adaptation strategy.
+
+These comprehensive results across all layers and datasets reinforce our interpretation that standard fine-tuning in CDFSL scenarios creates a problematic shortcut, where models prioritize easily alignable but non-discriminative patterns over semantically meaningful features, ultimately limiting their generalization capability in target domains.
+
+
+\begin{table}[t]
+	%\scriptsize
+    \vspace{-0.1cm}
+	\begin{center}
+    \caption{TIR with more backbones.}\vspace{-0.3cm}
+		%\vspace{-0.2cm}
+		\resizebox{0.48\textwidth}{!}{
+			\begin{tabular}{lccccc}
+				\toprule
+				Method (Shot) & CropDisease & EuroSAT & ISIC2018 & ChestX & Ave. \\
+				\midrule
+				ViT/SigLIP2 (1-shot) &80.98 & 66.52 & 29.04& 21.34 & 49.47 \\
+			
+                \textbf{+Ours} & \textbf{84.82} & \textbf{69.87} & \textbf{32.20} & \textbf{21.53} & \textbf{52.11} \\
+                 \midrule
+                 ViT/PE-Core (1-shot) &87.16 &  78.43 & 39.39& 21.93 & 56.73 \\
+			
+                \textbf{+Ours} & \textbf{88.84} & \textbf{80.17} & \textbf{40.31} & \textbf{22.23} & \textbf{57.89} \\
+                
+                 \midrule
+                 ViT/SigLIP2 (5-shot) &95.43 & 85.17 & 44.26& 23.68 & 62.14 \\
+			
+                 \textbf{+Ours} & \textbf{97.05} & \textbf{88.83} & \textbf{51.10} & \textbf{24.61} & \textbf{65.40} \\
+                 \midrule
+                 ViT/PE-Core (5-shot) &96.97 & 90.46 & 55.22& 25.52 & 67.04 \\
+                \textbf{+Ours} & \textbf{97.21} & \textbf{92.60} & \textbf{57.34} & \textbf{25.89} & \textbf{68.26} \\
+                 
+				\bottomrule
+		\end{tabular}}\vspace{-0.4cm}
+    \label{tab:more_backbone}
+    \end{center}
+\end{table}
+\begin{table}[h]
+	%\scriptsize
+    \vspace{-0.35cm}
+	\begin{center}
+    \caption{TIR with more adaptation strategies.}\vspace{-0.3cm}
+		%\vspace{-0.2cm}
+		\resizebox{0.48\textwidth}{!}{
+			\begin{tabular}{lccccc}
+				\toprule
+				Method (Shot) & CropDisease & EuroSAT & ISIC2018 & ChestX & Ave. \\
+				\midrule
+				CLIP + CoOp  &91.85 & 83.27 & 43.31& 22.67 & 60.28 \\
+			
+                 \textbf{+Ours} & \textbf{92.73} & \textbf{85.33} & \textbf{44.49} & \textbf{24.44} & \textbf{61.75} \\
+                 \midrule
+                 CLIP + LoRA(Text)  &92.74 & 82.98 & 42.97& 22.84 & 60.38 \\
+			
+                 \textbf{+Ours} & \textbf{93.19} & \textbf{83.26} & \textbf{47.35} & \textbf{23.33} & \textbf{61.78} \\
+                 \midrule
+                 CLIP + MaPLe &96.20 & 90.00 & 50.47& 24.11 & 65.20 \\
+			
+                 \textbf{+Ours} & \textbf{96.80} & \textbf{93.35} & \textbf{54.04} & \textbf{25.75} & \textbf{ 67.49} \\
+                  \midrule
+                 CLIP + LoRA(Vision)  &96.21 & 92.52 & 51.10& 24.13 & 65.99 \\ 
+			
+                 \textbf{+Ours} & \textbf{97.42} & \textbf{93.49} & \textbf{56.73} & \textbf{26.12} & \textbf{68.44} \\
+				\bottomrule
+		\end{tabular}}\vspace{-0.4cm}
+    \label{tab:more_strategies}
+    \end{center}
+\end{table}
+\subsection{Extending to more backbones}
+We evaluate our method on two representative backbones, SigLIP2~\cite{tschannen2025siglip} and PE-Core~\cite{bolya2025perception}, with results reported in Tab. \ref{tab:more_backbone}. Our approach consistently achieves improvements over the baselines in both the 1-shot and 5-shot settings, demonstrating its effectiveness across different architectures and few-shot scenarios.
+
+
+\subsection{Experiments with other finetuning strategies}
+We implement TIR with more fine-tuning strategies in Tab.~\ref{tab:more_strategies}, and observe consistent improvements across all settings. Specifically, when applied to CoOp~\cite{zhou2022conditional}, LoRA~\cite{hu2022lora} (Text), MaPLe~\cite{khattak2023maple}, and LoRA~\cite{hu2022lora}  (Vision), our method yields higher accuracy on each individual dataset. Notably, the gains are particularly pronounced on the more challenging ISIC2018 and ChestX datasets, and the overall average improvement reaches up to 2.45\% when combined with LoRA (Vision). These results demonstrate that TIR generalizes effectively across diverse adaptation strategies, consistently boosting few-shot performance.
+\begin{table}[t]
+	%\scriptsize
+	\begin{center}
+    \caption{Comparisons with three types of attention sink methods.}\vspace{-0.3cm}
+		%\vspace{-0.2cm}
+		\resizebox{0.48\textwidth}{!}{
+			\begin{tabular}{lcccccc}
+				\toprule
+				Method & Mark & CropDisease & EuroSAT & ISIC2018 & ChestX & Ave. \\
+				\midrule
+				Baseline & - &96.21 & 92.52 & 51.10& 24.13 & 65.99 \\
+				
+				  SPARC & ICML25 & 70.60& 62.61& 40.58 & 22.70 &  49.12\\
+				
+				  Registers & NeurIPS25 &96.54  & 90.67 & 50.53& 23.56 & 65.33  \\
+                 
+				  PAINT & CVPRW25 & 96.88 & 91.65 & 50.58 & 23.62 & 65.68 \\
+                 \textbf{TIR} & Ours & \textbf{97.42} & \textbf{93.49} & \textbf{56.73} & \textbf{26.12} & \textbf{68.44} \\
+				\bottomrule
+		\end{tabular}}\vspace{-0.4cm}
+    \label{tab:attnsink_method}
+    \end{center}
+\end{table}
+
+\subsection{Comparison with other attention sink works}
+
+We compare our method with existing approaches designed to mitigate attention sink phenomena, including SPARC~\cite{jung2025visual}, Registers~\cite{darcet2024vision}, and PAINT~\cite{arif2025paint}. As shown in Tab.~\ref{tab:attnsink_method}, these methods either underperform or yield only marginal improvements over the baseline in the source-free cross-domain few-shot learning setting. Specifically, SPARC causes a substantial performance drop across all datasets, achieving an average accuracy of only 49.12\%. Registers and PAINT obtain averages of 65.33\% and 65.68\%, respectively. Both are slightly below the baseline's 65.99\%. In contrast, our method consistently improves upon the baseline across every dataset, attaining the highest average accuracy of 68.44\%. These results demonstrate the effectiveness of our approach in addressing attention sink challenges under domain shift and few-shot constraints. 
+
+\begin{table}[t]
+	%\scriptsize
+	\begin{center}
+    \vspace{-0.3cm}
+    \caption{Comprehensive ablation study of different design choices for token recalibration on the 5-way 5-shot task.}
+		\vspace{-0.2cm}
+		\resizebox{0.48\textwidth}{!}{
+			\begin{tabular}{lcccccc}
+				\toprule
+				Method & CropDisease & EuroSAT & ISIC2018 & ChestX & Ave. \\
+				\midrule
+				Baseline&96.21 & 92.52 & 51.10& 24.13 & 65.99 \\
+				
+				  Only ``Sum=5'' weight=0& 97.21& 93.26& 55.00 & 25.15 &  67.66\\
+				
+				 Only ``Sum=1'' weight=2&97.24  & 92.99 & 53.72& 24.98 & 67.23  \\
+                 
+				 \textbf{Ours} & 97.42& \textbf{93.49} & \textbf{56.73} & \textbf{26.12} & \textbf{68.44} \\
+                 \midrule
+                 ``Sum=5'' weight=0 and ``Sum=1'' weight=2& \textbf{97.43} & 93.40& 56.72 & 25.92 &  68.37\\
+                 \midrule
+                 Only ``Sum=5'' weight=0.5& 96.22&92.54& 52.42 & 24.32 &  66.38\\
+                 Only ``Sum=5'' weight=0.1& 96.40&92.60& 52.75 & 24.61 &  66.59\\
+                 \midrule
+                 Only ``Sum=1'' weight=1.5& 97.18&92.96& 53.47 & 24.87 &  67.12\\
+                 Only ``Sum=1'' weight=3& 97.22&92.83& 53.44 & 24.81 &  67.08\\
+                 Only ``Sum=1'' weight=4& 97.15&92.79& 53.43 & 24.96 &  67.08\\
+                 Only ``Sum=1'' weight=5& 97.19&92.82& 53.37 & 24.65 &  67.01\\
+				\bottomrule
+		\end{tabular}}\vspace{-0.4cm}
+    \label{tab:design_choice}
+    \end{center}
+\end{table}
+\subsection{Other design choices}
+We present a comprehensive ablation study examining various design choices for our token recalibration strategy. The experimental results, summarized in the Tab.\ref{tab:design_choice}, provide valuable insights into the optimal configuration for addressing attention sink in SF-CDFSL scenarios.
+
+(1) \textbf{Critical Role of Sum=5 Suppression}: The experimental results demonstrate that completely suppressing Sum=5 tokens (setting their weights to 0) yields the most significant performance improvements. Alternative suppression strengths (weights of 0.5 or 0.1) prove substantially less effective, indicating that strong suppression of these non-discriminative sink tokens is essential for mitigating attention sink exacerbation.
+
+(2) \textbf{Robustness of Sum=1 Enhancement}: Interestingly, the enhancement of Sum=1 discriminative tokens shows remarkable robustness to specific weight values. Our experiments with enhancement weights of 1.5, 3, 4, and 5 reveal that any value greater than 1 produces comparable performance gains. This insensitivity to the exact enhancement magnitude suggests that the crucial factor is simply providing positive reinforcement to class-specific tokens rather than fine-tuned weight optimization.
+
+
+(3) \textbf{Effectiveness of Minimal Intervention}: Perhaps most notably, the combination of solely suppressing Sum=5 tokens while enhancing Sum=1 tokens achieves performance nearly equivalent to our complete method (which additionally handles intermediate Sum=2,3,4 tokens). This finding indicates that the core attention sink problem in SF-CDFSL primarily stems from the extreme cases of completely non-discriminative and highly discriminative tokens.
+
+These insights lead to a simplified and generalizable approach for SF-CDFSL: in K-way N-shot settings, setting the weight of Sum=K tokens to 0 while assigning Sum=1 tokens any weight greater than 1 effectively addresses the attention sink exacerbation problem. This simplified strategy maintains the performance benefits of our complete method while offering greater practicality and easier implementation for various few-shot learning configurations.
+
+The robustness of this approach across different enhancement weights and its effectiveness with minimal intervention make it particularly suitable for real-world SF-CDFSL applications where architectural simplicity and parameter insensitivity are valuable attributes.

@@ -1,0 +1,133 @@
+\begin{figure*}[t]
+\vspace{-0.4cm}
+	\centering
+    
+	\includegraphics[width=2.0\columnwidth]{method.pdf}
+    \vspace{-0.3cm}
+  \caption{Overview of our Token Importance Recalibration (TIR) framework. The image and text inputs are processed through the CLIP encoders to obtain patch features and textual embeddings.  Between specific transformer blocks (blocks 8-9 and 10-11), we compute the cosine similarity between projected visual tokens and all class text embeddings, then identify sink tokens and discriminative tokens through top-k selection. Based on the cross-class activation pattern, we compute sum score and apply our linear re-weighting scheme to suppress attention sink tokens (``$\text{sum}=5$'') while enhancing discriminative tokens (``$\text{sum}=1$''). The recalibrated features are then propagated through subsequent layers, enabling the model to focus on those hard tokens for improved cross-domain classification.}
+  \vspace{-0.3cm}
+  \label{fig:method}
+\end{figure*}
+
+\vspace{-0.2cm}
+\section{Method}
+\vspace{-0.1cm}
+
+
+
+%Token Importance Recalibration for Cross-Domain Few-Shot Learning
+
+Based on the above analysis and interpretation, we develop a simple yet effective Token Importance Recalibration (TIR) approach that dynamically re-weights visual tokens according to their semantic discriminability during target-domain fine-tuning. Our method is inserted between specific transformer blocks in the CLIP visual encoder (specifically in deeper layers), where we empirically find the attention sink phenomenon becomes most pronounced.
+
+As illustrated in Fig.\ref{fig:method},  given a batch of input images $\mathbf{I} \in \mathbb{R}^{B \times H \times W \times C}$, they are first processed through the initial transformer blocks to obtain visual features $\mathbf{V} \in \mathbb{R}^{B \times M \times D_v}$, where $B$ denotes batch size, $M$ the number of image tokens, and $D_v$ the visual feature dimension. These features are extracted from specific intermediate blocks (typically after the 8th and 10th blocks). We first project these visual features to align with the text embedding space:
+\begin{equation}
+\setlength{\abovedisplayskip}{5pt}
+\setlength{\belowdisplayskip}{5pt}
+\mathbf{V}' = \text{LayerNorm}(\mathbf{V}) \mathbf{W}_p
+\label{eq:v2t}
+\end{equation}
+where $\mathbf{W}_p \in \mathbb{R}^{D_v \times D_t}$ is the visual-text projection matrix in CLIP and $D_t$ represents the text feature dimension.
+
+We then compute the cosine similarity between each projected visual token and all textual class embeddings $\mathbf{T} \in \mathbb{R}^{K \times D_t}$, where $K$ is the number of classes (typically $K=5$ in 5-way setting):
+\begin{equation}
+\setlength{\abovedisplayskip}{5pt}
+\setlength{\belowdisplayskip}{5pt}
+s_{b,i,j} = \frac{\mathbf{v}'_{b,i} \cdot \mathbf{t}_j}{\|\mathbf{v}'_{b,i}\| \|\mathbf{t}_j\|}, \quad b \in [1,B], i \in [1,M], j \in [1,K]
+\label{eq:cos_sim}
+\end{equation}
+To identify tokens with high similarity to specific classes, we construct a binary similarity matrix by selecting the top-$k$ most similar tokens for each class:
+\begin{equation}
+\setlength{\abovedisplayskip}{5pt}
+\setlength{\belowdisplayskip}{5pt}
+\mathbf{S}^{\text{binary}}_{b,i,j} = 
+\begin{cases} 
+1 & \text{if } s_{b,i,j} \in \text{top-}k(\mathbf{s}_{b,:,j}) \\
+0 & \text{otherwise}
+\end{cases}
+\label{eq:binary}
+\end{equation}
+The Sum score, that can identify the degree to which this token is attended by all classes, is computed by aggregating its binary indicators across all classes:
+\begin{equation}
+\setlength{\abovedisplayskip}{5pt}
+\setlength{\belowdisplayskip}{5pt}
+\text{Sum}_{b,i} = \sum_{j=1}^{K} \mathbf{S}^{\text{binary}}_{b,i,j}
+\end{equation}
+Based on the empirical observation that tokens with $\text{Sum}_{b,i} = 5$ exhibit attention sink behavior while tokens with $\text{Sum}_{b,i} = 1$ represent class-discriminative patterns, we apply a conditional linear re-weighting scheme:
+\begin{equation}
+\setlength{\abovedisplayskip}{5pt}
+\setlength{\belowdisplayskip}{5pt}
+w_{b,i} = = 
+\begin{cases} 
+ 1 - \beta \times (\text{Sum}_{b,i} - \alpha) & \text{if  } \text{Sum} > 0  \\
+1 & \text{otherwise}
+\end{cases}
+\label{eq:sum}
+\end{equation}
+where $\alpha = 3$ serves as the neutrality threshold and $\beta = 0.5$ controls the suppression/enhancement intensity. This formulation suppresses non-discriminative sink tokens ($\text{Sum}_{b,i} = 5 \rightarrow w_{b,i} = 0$) while enhancing discriminative ones ($\text{Sum}_{b,i} = 1 \rightarrow w_{b,i} = 2$).
+
+
+\begin{table*}[t]
+\vspace{-0.3cm}
+	\begin{center}
+     \caption{Comparison with state-of-the-art works by the 5-way 1-shot and 5-way 5-shot classification.}\vspace{-0.3cm}
+      \label{tab:sotas}
+		\resizebox{1.0\textwidth}{!}{
+			\begin{tabular}{lcccccccccc}
+				\toprule
+				Method & Mark &Backbone & Shot & Source & Target & ISIC & EuroSAT & CropDiseases  & ChestX & Ave. \\
+				\midrule
+				StyleAdv-FT~\cite{fu2023styleadv} & CVPR-23 &ViT/DINO &  1 & $\checkmark$& $\checkmark$ & 33.99 & 74.93 & 84.11 & 22.92& 53.99 \\
+				FLoR~\cite{zou2024flatten} &CVPR-24  &ViT/DINO  & 1 & $\checkmark$ &$\checkmark$  & 35.49 & 73.09 & 83.55 & 23.26& 53.85 \\
+                DAMIM~\cite{ma2024reconstruction} &AAAI-25 &ViT/DINO    & 1 & $\checkmark$ & $\checkmark$  & 36.35 & 73.61 & 83.90& 23.38 & 54.31
+                \\
+                CD-CLS~\cite{zoucloser} & NeurIPS-24&ViT/DINO  & 1 & $\checkmark$ & $\checkmark$ & 35.56 & 74.97 & 84.53 &  23.39 & 54.62
+                \\
+               AttnTemp~\cite{zouattention} & NeurIPS-24 &ViT/DINO &  1 & $\checkmark$ &$\checkmark$ & 38.05 & 75.09 & 84.78 & 23.63 & 55.39
+                \\
+				ReCIT~\cite{yi2025revisiting} &ICML-25 &ViT/DINO & 1 & $\checkmark$ &  $\checkmark$  & 38.48 & 75.23 & 85.92 & 23.84& 55.87\\
+				REAP~\cite{yi2025random} &ICML-25 &ViT/DINO & 1 & $\checkmark$ &  $\checkmark$  & 38.67 & 75.97 & 85.33 & \textbf{24.17}& 56.04\\
+                FN+VDB~\cite{yazdanpanah2022visual} &CVPR-22 &RN18 & 1 &  - &  $\checkmark$ & 32.96 & 69.67 & 79.68 & 22.64 & 51.24\\
+                IM-DCL~\cite{xu2024enhancing} &TIP-24 &RN10 & 1 &  - &  $\checkmark$  & 38.13 & 77.14 & 84.37 & 23.98& 55.91\\
+                StepSTP~\cite{xu2024step} &TPAMI-25 &ViT/CLIP & 1 &  - &  $\checkmark$  & 32.97 & 70.01 & 84.84 & 22.84& 52.68\\
+                CLIP-LoRA-Vision~\cite{zanella2024low} &CVPRW-24 &ViT/CLIP & 1 &  - &  $\checkmark$  & 35.23 & 81.41 & 85.32  & 21.73 & 55.92 \\
+                \textbf{CLIP-LoRA-Vision + TIR}&Ours&ViT/CLIP & 1 & - &  $\checkmark$& \textbf{39.38}& \textbf{82.53} & \textbf{86.91}  & \underline{23.98}& \textbf{58.20  }\\
+                \midrule
+				StyleAdv-FT~\cite{fu2023styleadv} & CVPR-23 &ViT/DINO    & 5 & $\checkmark$ &  $\checkmark$  & 51.23 & 90.12 & 95.99 &26.97& 66.08 \\
+				FLoR~\cite{zou2024flatten} &CVPR-24  &ViT/DINO  & 5 & $\checkmark$ &$\checkmark$ & 53.06 & 90.75 & 96.47 & 27.02& 66.83 \\
+                DAMIM~\cite{ma2024reconstruction} &AAAI-25 &ViT/DINO    & 5 & $\checkmark$ & $\checkmark$  & 54.86 & 91.18 & 96.34 & 27.82& 67.55
+                \\
+                CD-CLS~\cite{zoucloser} & NeurIPS-24&ViT/DINO  & 5 & $\checkmark$ & $\checkmark$  & 54.69 & 91.53 & 96.27 &27.66& 67.54
+                \\
+                AttnTemp~\cite{zouattention} & NeurIPS-24&ViT/DINO  & 5 & $\checkmark$ & $\checkmark$  & 54.91 & 90.82 & 96.66 &28.03& 67.61
+                \\
+				ReCIT~\cite{yi2025revisiting} &ICML-25 &ViT/DINO & 5 & $\checkmark$ &  $\checkmark$ & 54.91 & 91.58 &  96.85& 28.88 & 68.06 \\
+				REAP~\cite{yi2025random} &ICML-25 &ViT/DINO & 5 & $\checkmark$ &  $\checkmark$  & 55.28 & 91.79 &  96.71& 28.34& 68.03 \\
+                FN+VDB~\cite{yazdanpanah2022visual} &CVPR-22 &RN18 & 5 &  - &  $\checkmark$  & 47.48 & 87.31 & 94.63& 25.55 & 64.74\\
+                IM-DCL~\cite{xu2024enhancing} &TIP-24 &RN10 & 5 &  - &  $\checkmark$  & 52.74 & 89.47 & 95.73 & \textbf{28.93}& 66.72\\
+                StepSTP~\cite{xu2024step} &TPAMI-25 &ViT/CLIP & 5 &  - &  $\checkmark$  & 52.12 & 89.40 & 96.01 & 26.36& 65.97\\
+                CLIP-LoRA-Vision~\cite{zanella2024low} &CVPRW-24  &ViT/CLIP & 5 &  - &  $\checkmark$  & 51.10 & 92.52 & 96.21 & 24.13& 65.99  \\
+                \textbf{CLIP-LoRA-Vision + TIR}&Ours &ViT/CLIP & 5 & - &  $\checkmark$  & \textbf{56.73} & \textbf{93.49} & \textbf{97.42} & 26.12& \textbf{68.44 } \\
+				\bottomrule
+        \end{tabular}}
+	\end{center}\vspace{-0.6cm}
+   
+\end{table*}
+
+The recalibrated visual features are computed as:
+\begin{equation}
+\setlength{\abovedisplayskip}{5pt}
+\setlength{\belowdisplayskip}{5pt}
+\mathbf{V}^{\text{weighted}} = \mathbf{w} \odot \mathbf{V}
+\label{eq:reweight}
+\end{equation}
+where $\odot$ denotes element-wise multiplication and the weight tensor $\mathbf{w} \in \mathbb{R}^{B \times M}$ is broadcast appropriately.
+The recalibrated features are then passed through the remaining transformer blocks. The final class embedding $\mathbf{V}_{\text{class}}$ is obtained from the last layer (typically the [CLS] token) and compared with textual embeddings to compute the cross-entropy loss as illustrated in Eq.~\ref{eq:cross_entropy}
+
+
+%This approach enables the model to focus on semantically discriminative patterns while mitigating the attention sink effect. As further analyzed in the appendix, this insight yields a simplified strategy that is effective in practical $K$-way $N$-shot settings: setting the weight of Sum=$K$ tokens to $0$ while assigning Sum=$1$ tokens any weight greater than $1$ achieves nearly equivalent performance with minimal intervention. Overall, this approach effectively shifts the model's learning focus from sink tokens to class-discriminative tokens, improving target-domain fine-tuning.
+This approach enables the model to focus on semantically discriminative patterns while mitigating the attention sink effect. This approach effectively shifts the model's learning focus from sink tokens to class-discriminative tokens, improving target-domain fine-tuning.
+
+As further analyzed in the appendix, this insight yields a simplified strategy that is effective in practical $K$-way $N$-shot settings: setting the weight of Sum=$K$ tokens to $0$ while assigning Sum=$1$ tokens any weight greater than $1$ achieves nearly equivalent performance with minimal intervention. This simplified strategy maintains the performance benefits of our complete method while offering greater practicality and easier implementation for various few-shot learning configurations.
+
+
+

@@ -1,0 +1,56 @@
+\section{Introduction}
+\label{sec:intro}
+\vspace{-0.1cm}
+Cross-Domain Few-Shot Learning (CDFSL)~\cite{zou2024flatten,yi2025revisiting} seeks to adapt models pre-trained on large-scale source-domain datasets (e.g., ImageNet) to specialized target domains (e.g., medical or satellite imagery) where only very few labeled examples are accessible. As large pre-trained models become more widespread, source-free fine-tuning, where no source-domain data is available during target-domain fine-tuning, has emerged as a more practical task~\cite{xu2024enhancing} in CDFSL. Although vision-language models (VLM)~\cite{zhao2023clip} such as CLIP have shown strong generalization across a variety of vision tasks, their potential for few-shot fine-tuning in cross-domain scenarios remains relatively underexplored.
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=1.0\columnwidth]{mov.pdf}
+    \vspace{-0.7cm}
+	\caption{
+    (a) We visualize highly attended visual tokens for different target-domain classes of the pre-trained VLM (before fine-tuning), finding that although substantial overlap exists across classes (i.e., attention sink), minor differences still remain. 
+    (b) However, after standard target-domain few-shot fine-tuning, these highly attended tokens become completely identical across different classes, demonstrating significant exacerbation of the attention sink phenomenon and harming the discriminability. 
+    This reveals a critical question: why does the few-shot fine-tuning intensify the attention sink problem in VLMs? In this paper, we will delve into this phenomenon for an interpretation, and propose methods based on it for better target-domain fine-tuning.
+    (c) With our method, the attention sink is significantly alleviated, where different visual tokens now properly attend to their corresponding semantic concepts, greatly improving the discriminability.}\vspace{-0.3cm}
+	\label{fig:sink}
+\end{figure}
+
+%In VLMs, some works~\cite{???} observe that the attention sinks on fixed visual tokens, although given different text instructions, but the underlying cause is still controversial, which leads to illusion but is seldom studied in the CDFSL task. 
+%In this paper, we also observe attention sinks on target-domain images and find a rarely studied phenomenon: \textbf{the few-shot fine-tuning process in CDFSL significantly exacerbates the attention sink problem}.
+%As shown in \cref{fig:sink}, we visualize visual tokens that are the most attended by different class texts, finding that before fine-tuning, although these high-attention tokens exhibit substantial overlap across classes (\cref{fig:sink}a), some minor difference in the attention still exists; however, after cross-domain few-shot fine-tuning, they become totally identical (\cref{fig:sink}b). 
+%This phenomenon raises a possible cause of attention sinks: why does cross-domain few-shot fine-tuning significantly intensify the attention sink problem?
+
+In VLMs, attention sink, as a widely observed phenomenon~\cite{gu2024attention}, is a double-edged sword to help the model aggregate information~\cite{xiao2023efficient}, but also leads to hallucination~\cite{wang2025mirage,zhang2024seeing}. However, in this paper, we find a rarely studied phenomenon: \textbf{the few-shot fine-tuning process in CDFSL significantly exacerbates the attention sink phenomenon}, leading to only the negative side of it. For example, as shown in \cref{fig:sink}, we visualize visual tokens that are the most attended by different class texts, finding that before fine-tuning, although these high-attention tokens exhibit substantial overlap across classes (\cref{fig:sink}a), some minor difference in the attention still exists; however, after cross-domain few-shot fine-tuning, they become totally identical (\cref{fig:sink}b). 
+This phenomenon raises a critical question: why does cross-domain few-shot fine-tuning significantly intensify the attention sink problem?
+
+
+In this paper, we delve into this phenomenon for an interpretation and a solution. 
+%By quantitatively measuring the norm of these visual sink tokens across layers, we find that (1) although the attention sink exists in the source domain, the model can still majorly focus on tokens activated only by a specific class, making the model discriminative on the source domain; (2) the large domain gap between the source and target domains significantly reduces the attention on the discriminative visual token, indicating hardly transferred source-domain patterns; and (3) the fine-tuning process is the major cause of the exacerbation of attention sink.
+%To further understand why finetuning leads to this problem, we then find that the sink tokens contain excessive domain information of the target domain, and these tokens are initially much closer to all target-domain class names, even without fine-tuning.
+%These results indicate that due to the hardly transferred source-domain patterns, the model tends to focus on only the \textbf{simple tokens} that are initially closer to target domains, so as to 
+Through extensive experiments, we find that these exacerbated sink tokens contain excessive domain information, and are much closer to \textbf{all} target-domain classes \textbf{even without fine-tuning}. This indicates that due to the huge domain gap between the source and target domains, the model pays excessive attention to those \textbf{simple tokens} that are initially easier to align with target-domain classes for easier domain adaptation, therefore absorbing excessive domain information. \textit{This tendency of fine-tuning acts as a \textbf{shortcut} that reduces the learning of discriminative tokens} (i.e., attended by only a specific class, which is measured to be much further than those simple tokens and is thus \textbf{harder} to learn).
+In a word, such a shortcut of domain adaptation significantly exacerbates the attention sink on these simple tokens.
+
+In contrast, in the source domain, since it is similar to VLMs' pre-training data, we find that although the attention sink exists, the model can still majorly focus on tokens attended by a specific class. 
+Therefore, we need to shrink the model's tendency from learning those simple tokens (i.e., sink tokens, inherently closer to target-domain classes) to those harder tokens (i.e., discriminative tokens, further than simple tokens to target-domain classes), just like the token distribution on the source domain.
+
+
+Based on the above interpretation, to achieve this goal, we design a simple yet effective method to dynamically re-weight the token according to its relevance with the fine-tuning classes, which smoothly assigns simple tokens with lower weights and those discriminative but harder ones with higher weights.
+Extensive experiments on four CDFSL benchmarks with large domain gaps demonstrate that we successfully shift the learning of simple (sink) tokens to the learning of harder (discriminative) tokens, thereby significantly reducing sink tokens (\cref{fig:sink}c) and outperforming state-of-the-art approaches.
+
+
+In summary, our contributions can be listed as follows.
+%\vspace{-0.3cm}
+\begin{itemize}
+\item To the best of our knowledge, we are the first to find that the target-domain fine-tuning in CDFSL significantly amplifies the attention sink.
+
+\item We delve into this phenomenon for an interpretation, finding the model's shortcut in learning those simple tokens that are initially closer to all target-domain classes for easier domain adaptation, sacrificing the learning of harder (further) but more discriminative tokens, leading to the significantly amplified sink problem.
+
+\item Based on this interpretation, we further propose a method to explicitly suppress the model's shortcut in learning of simple tokens, shifting its learning from simple tokens to those harder but more discriminative ones, thereby addressing the sink problem and improving performance.
+
+\item Extensive experiments on four benchmark datasets validate our rationale and new state-of-the-art performance.
+\end{itemize}
+
+
+
+

@@ -1,0 +1,127 @@
+\vspace{-0.1cm}
+\section{Delve into Exacerbated Attention Sinks}
+\label{sec:analysis and interpretation}
+\vspace{-0.1cm}
+
+\subsection{Preliminaries}
+%\vspace{-0.2cm}
+\label{sec:preliminaries}
+\textbf{Source-Free Cross-Domain Few-Shot Learning:}
+ Given a target domain dataset ${D}_T$, an episode $E = \{(S, Q), Y\}$ is randomly sampled for meta-testing, formulated as an N-way K-shot problem\cite{zou2024flatten,xu2023deep}. Specifically, for each episode $E$ from ${D}_T$, $N$ classes with $K$ labeled images are sampled to form the support set $S$, and the same $N$ classes with $M$ different images comprise the query set $Q$. The label set for these $N$ classes is denoted as $Y = \{{c_i}\}_{i=1}^N$. The support set $S$ is utilized for training the model, while the query set $S$ is used to evaluate accuracy.
+
+\vspace{0.1cm}
+\noindent\textbf{Fine-tuning in CLIP:} For classification, a prompt template (e.g., ``a photo of a \{dog\}") is used to generate textual descriptions for each class\cite{zhang2025decoupling}. Let $\mathbf{r}_k$ be the tokenized prompt for class $k$, the text encoder produces its embedding $\mathbf{t}_k = F_t(\mathbf{r}_k)$. Similarly, each image $\mathbf{x}_i$ is processed by the visual encoder $F_v$ to obtain the normalized visual embedding  $\mathbf{f}_i = F_v(\mathbf{x}_i)$. The cross-entropy loss for the task defined over the image-text similarity scores is:
+%CLIP~\cite{radford2021learning} establishes a contrastive learning framework for vision-language alignment. Given an image-text pair $(x^v_i, x^t_i)$, it employs separate encoders to extract normalized visual and textual features: $\mathbf{v}_i = F_v(x^v_i)$ and $\mathbf{t}_i = F_t(x^t_i)$. The model is trained with a symmetric contrastive loss over a batch of $N$ pairs:
+%\begin{equation}
+%p_{i,j} = \frac{\exp(\text{sim}(\mathbf{f}_i, \mathbf{t}_j)/\tau)}{\sum_{j=1}^K \exp(\text{sim}(\mathbf{f}_i, \mathbf{t}_j)/\tau)},
+%\end{equation}
+\begin{equation}
+\setlength{\abovedisplayskip}{5pt}
+\setlength{\belowdisplayskip}{5pt}
+\mathcal{L}_{\text{cross}} = -\frac{1}{N}\sum_i \log \frac{\exp(\text{sim}(\mathbf{f}_i, \mathbf{t}_i)/\tau)}{\sum_j \exp(\text{sim}(\mathbf{f}_i, \mathbf{t}_j)/\tau)},
+\label{eq:cross_entropy}
+\end{equation}
+where $\text{sim}(\mathbf{f}_i, \mathbf{t}_j) = \frac{\mathbf{f}_i^\intercal \mathbf{t}_j}{|\mathbf{f}_i||\mathbf{t}_j|}$ denotes cosine similarity between image sample $i$ and text prompt $j$, and $\tau$ is a temperature coefficient, which is typically set to 0.01 in CLIP.
+
+
+
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=1.02\columnwidth]{norm_layer.pdf}
+    \vspace{-0.7cm}
+	\caption{
+    (a) Illustration of the sum score calculation: we compute the similarity between each image token and all class text embeddings, then categorize tokens by their cross-class activation patterns, where ``Sum=5" indicates tokens active across all classes while ``Sum=1" represents class-specific discriminative tokens. 
+    (b) At layer 3, both source and target domain models show similar attention distributions with weak semantic awareness. At layer 10, the source domain model develops specialized attention to discriminative tokens (``Sum=1"), while the target domain fine-tuned model shifts toward non-discriminative tokens (``Sum=5") with significantly higher norms, demonstrating that fine-tuning, instead of merely cross-domain transfer, serves as the primary driver of attention sink exacerbation.
+    }\vspace{-0.3cm}
+	\label{fig:layer_norm`}
+\end{figure}
+
+\subsection{Target-domain fine-tuning exacerbates attention sink}
+Given our finding that cross-domain fine-tuning exacerbates the visual attention sink, we then investigate whether this phenomenon originates primarily from the cross-domain shift or the fine-tuning process itself. Following previous work\cite{wu2024attention}, we employ the norm value to identify the sink tokens and conduct a layer-wise analysis of semantic awareness on the 5-way 5-shot task.
+
+Specifically, we compute the similarity between each image token and all class name embeddings, then analyze tokens with top-30\% cosine similarities with each class. As shown in Fig.~\ref{fig:layer_norm`}a, if the token shows the top-30\% similarity to a given class, then the corresponding box is set to 1. By summing up the number of classes that a token shows top-30\% similarity to, we can identify the degree to which this token is attended by all classes.
+Therefore, ``Sum=5" represents tokens highly active across all five classes, meaning it loses the discriminability to classes, while "Sum=1" indicates discriminative tokens unique to a single class (see Fig.~\ref{fig:method} for methodological details).
+
+
+\vspace{0.1cm}
+\noindent\textbf{Cross-Domain Impact.} 
+As shown in \cref{fig:layer_norm`}b, we measure the norm of the ``Sum=1,2,..,5'' tokens, representing the importance that the model assigns to these tokens~\cite{gu2024attention}.
+%Our layer-wise analysis reveals distinct developmental patterns between source and target domains. 
+In the source domain, the token norm of different sum numbers is similar in shallow layers (e.g., layer 3, more layers are in the appendix), showing weak semantic awareness in shallow layers. 
+With the layer going deeper, the model progressively develops specialized norms to discriminative tokens (``Sum=1") in deeper layers (layer 10), indicating the discriminability appears in deep layers. 
+However, although similar norm distribution is in the shallow layers of target domains (the pre-training line on ISIC~\cite{codella2019skin} and ChestX~\cite{Wang_2017}, more datasets are in the appendix), the specialized norm on discriminative tokens (``Sum=1'') does not appear, demonstrating the fundamental challenge of cross-domain shift lies in the failed transfer of complex semantic features, leaving target-domain models with limited effective patterns to reuse for target-domain fine-tuning.
+
+
+
+\vspace{0.1cm}
+\noindent\textbf{Fine-Tuning Impact.} The fine-tuning process reveals a different but more critical pattern. While shallow layers remain mostly similar to the pre-training line, we observe significantly increased norm of ``Sum=5'' tokens in deep layers. 
+This behavior fundamentally differs from that of the source domain\footnote{Since the source-domain data is similar to the pre-training data of CLIP, we assume the pre-trained model on the source-domain dataset does not need to be further fine-tuned}, where the model focuses on the most discriminative image tokens(``Sum=1"). 
+Moreover, since the token norm is significantly higher than most tokens, it is indeed the sink token. In other words, the standard target-domain fine-tuning causes the exacerbation of attention sinks.
+
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=0.9\columnwidth]{7way_cka.pdf}
+    \vspace{-0.2cm}
+	\caption{ (a) In the 7-way evaluation of models fine-tuned on 5-way classes, the norm distribution demonstrates that the model primarily focuses on tokens showing high similarity to all classes in the domain, including classes outside the training classes. This indicates that fine-tuning drives the model to learn domain-level information, instead of merely the given training classes. (b) To verify this, we use the CKA similarity to measure the domain similarity, where a higher similarity indicates less domain information. Results validate that ``Sum=5'' tokens capture domain information: removing these tokens increases the domain similarity.
+}\vspace{-0.3cm}
+	\label{fig:cka}
+\end{figure}
+
+\subsection{Sink tokens absorb domain information}
+
+While fine-tuning indeed improves performance, this raises a fundamental question: why does the fine-tuning process tend to learn sink tokens? 
+%We hypothesize that since the source-pretrained model is suboptimal for the target domain, the model may be learning these universally responsive tokens to capture characteristics of the entire domain rather than fitting the specific task.
+To answer this question, we need to know what information is contained in these sink tokens.
+%To test this hypothesis, we examine whether the fine-tuned model specializes only on the training categories or adapts to the broader domain. 
+Since these tokens are fine-tuned to be close to all fine-tuned target-domain classes, we first test whether these tokens are also fine-tuned to be close to target-domain classes that are not fine-tuned on.
+Therefore, we fine-tune the model in a 5-way 5-shot setting but evaluate it on a 7-way test setup. 
+As shown in \cref{fig:cka}a, results reveal that the model increasingly attends to tokens showing high similarity across more categories, including those outside the training set, rather than focusing solely the five training classes. This indicates that fine-tuning drives the model to adapt to the entire domain, rather than just the current 5-way task.
+
+
+%Since the model by focusing on tokens with high perceptibility across all categories to achieve domain adaptation rather than specific tasks, we conjecture that these universally high-perceptibility tokens represent domain-specific information unique to the target domain. 
+Therefore, we further hypothesize that these sink tokens mainly contain domain information that is crucial for target-domain adaptation.
+To verify it, we follow \cite{zou2024compositional,zoucloser,ma2024reconstruction} to use Centered Kernel Alignment (CKA) similarity to measure the domain similarity between the source and target domains, where higher domain similarity means lower domain information. 
+We test four models: the pretrained model with/without masking ``Sum=5'' tokens, and the fine-tuned model with/without masking these tokens (denote the masking of ``Sum=5'' tokens as mask5 in \cref{fig:cka}b).
+%We compute CKA across four feature sets: non-finetuning (all tokens), non-finetuning (excluding high-perceptibility tokens), finetuned(all tokens), and finetuned(excluding high-perceptibility tokens). 
+As shown in \cref{fig:cka}b, we have three findings:
+
+(1) Removing ``Sum=5'' tokens of the pre-trained model increases the CKA value, indicating these tokens inherently carry domain information; 
+
+(2) After fine-tuning, the CKA value drops significantly, confirming the model absorbs target-domain information; 
+
+(3) Removing ``Sum=5'' tokens after fine-tuning greatly elevates CKA, demonstrating they capture substantial domain information.
+
+Together, these results validate that ``Sum=5'' tokens serve as a role to absorb target-domain information, enabling the model to adapt to target domains.
+
+
+
+\subsection{Shortcut of domain adaptation exacerbates attention sink}
+
+Based on the above experiments, we understand that the model tends to adapt to the target domain against huge domain gaps during fine-tuning, but why are these tokens selected (instead of those discriminative ``Sum=1'' tokens)?
+
+%To understand why the model preferentially learns non-discriminative tokens with high perceptibility across all text embeddings during fine-tuning, 
+Therefore, we quantitatively analyze the properties of these tokens. We measure the average similarity between different tokens and target-domain fine-tuning classes, including ``Sum=0'', ``Sum=1'', ``Sum=5'' tokens, and tokens other than ``Sum=0'', ``Sum=1'', ``Sum=5'' tokens, denoted as ``Sum=0\_OP'', ``Sum=1\_OP'', ``Sum=5\_OP'' tokens, respectively.
+As in \cref{fig:distance}, we find that: 
+
+(1) Those ``Sum=5'' tokens exhibit higher similarity compared to other tokens, even without fine-tuning; 
+
+(2) The cross-modal similarity consistently increases, and that of ``Sum=5'' tokens increases the most.
+
+%When we locate tokens at the same spatial positions in the non-finetuned model, we observe they already inherently maintain closer proximity to the textual modality in the representation space. This indicates these tokens naturally represent simpler patterns that are spatially closer to the textual modality.
+
+Since \cite{xu2020cross} pointed out the cross-modal misalignment problem under cross-domain scenarios, one behavior of domain adaptation is to re-align the visual and text features, represented as increasing the cross-modal similarity. Therefore, we draw the following conclusion:
+
+Under huge domain gaps between the source and target domains, the pre-trained model can hardly fit the target domain. The fine-tuning process drives the model to learn to adapt to the target domain (verified in \cref{fig:cka}), represented as re-aligning the visual and text features (verified in \cref{fig:distance}). However, the model can reuse only a limited set of pre-trained patterns (verified in \cref{fig:layer_norm`}), and only scarce data is available for training. Therefore, it is difficult for the model to learn useful patterns during fine-tuning. \textbf{As a shortcut, the model seeks to align those simple visual tokens (``Sum=5'' tokens) that are initially closer to class texts} (without fine-tuning, validated in \cref{fig:distance}), \textbf{which are easier to align with these texts for domain adaptation}. As a result, excessive domain information is stored in these tokens, leading to significantly increased norms and exacerbating the attention sink.
+
+However, such a shortcut learning process sacrifices the learning of discriminative tokens (``Sum=1''), as the initial visual-text similarity of these tokens is smaller than ``Sum=5'' tokens. Therefore, we need to redirect the learning of ``Sum=5'' tokens to other discriminative tokens, which we aim to achieve in the next section.
+
+\begin{figure}[t]
+	\centering
+	\includegraphics[width=1.0\columnwidth]{distance.pdf}
+    \vspace{-0.7cm}
+	\caption{Quantitative analysis reveals that ``Sum=5'' tokens exhibit higher visual-text similarity than others even without fine-tuning, showing these tokens are easier to be learned to align with target-domain classes for domain adaptation. Therefore, we conclude that the exacerbated attention sink problem is essentially a shortcut of domain adaptation, sacrificing the learning of other discriminative tokens (``Sum=1'') whose visual-text similarity is smaller and are thus harder to align with target-domain classes.
+    }\vspace{-0.2cm}
+	\label{fig:distance}
+\end{figure}

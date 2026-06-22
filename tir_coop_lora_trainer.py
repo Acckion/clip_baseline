@@ -977,6 +977,37 @@ class TIRVisionTransformer(nn.Module):
         self.visual_dim = visual_dim
         self.text_dim = text_dim
 
+        # Replace each TIRModule's random-init proj with CLIP's pre-trained visual.proj,
+        # AND swap its random-init LayerNorm for CLIP's ln_post.
+        # Paper Eq.2 says V' = LayerNorm(V) W_p where W_p is CLIP's visual-text projection
+        # matrix. In CLIP, ln_post + visual.proj is the canonical pre-projection norm pair
+        # (the baseline forward uses this pair on the final CLS token at line 1020-1023).
+        # The default nn.LayerNorm(768) inside TIRModule is uninitialized noise — replacing
+        # it with the trained ln_post preserves CLIP's representation geometry.
+        #
+        # Critical: both ln_post and visual.proj are CLIP's pre-trained weights and MUST stay
+        # frozen. Paper §3 only learns the scalar weight w from data; the projection geometry
+        # is fixed. Without `requires_grad=False`, the trainer's optimizer
+        # (`lora_params + tir_params` at line 1628) would update these CLIP weights at
+        # lr=2e-4 and corrupt the pre-trained feature space within 100 epochs.
+        clip_vp = getattr(base_visual, 'proj', None)
+        clip_ln_post = getattr(base_visual, 'ln_post', None)
+        if clip_vp is not None:
+            for m in self.tir_modules.values():
+                with torch.no_grad():
+                    m.proj.weight.copy_(clip_vp.data.t())
+                    if m.proj.bias is not None:
+                        m.proj.bias.zero_()
+                if clip_ln_post is not None:
+                    m.ln = clip_ln_post
+                # Freeze the CLIP-borrowed weights. The whole TIRModule is non-parametric
+                # by paper design (Eq.6 derives w from frozen similarity).
+                m.proj.weight.requires_grad = False
+                if m.proj.bias is not None:
+                    m.proj.bias.requires_grad = False
+                for p in m.ln.parameters():
+                    p.requires_grad = False
+
     def forward(self, x, text_embeddings=None, params=None):
         if params is None:
             class _P:
@@ -1007,7 +1038,7 @@ class TIRVisionTransformer(nn.Module):
 
             if i in self.tir_layers and text_embeddings is not None:
                 cls_token = x[0:1, :, :]
-                visual_tokens = x[1:, :, :]
+                visual_tokens = x[1:, :, :].permute(1, 0, 2).contiguous()
                 if params.aux_container.get('run_diagnostics', False):
                     params.aux_container[f'pre_tir_patch_layer_{i}'] = visual_tokens.clone()
                     params.aux_container[f'pre_tir_cls_layer_{i}'] = cls_token.clone()
@@ -1015,7 +1046,7 @@ class TIRVisionTransformer(nn.Module):
                 if params.aux_container.get('run_diagnostics', False):
                     params.aux_container[f'post_tir_patch_layer_{i}'] = recalibrated.clone()
                     params.aux_container[f'post_tir_cls_layer_{i}'] = cls_token.clone()
-                x = torch.cat([cls_token, recalibrated], dim=0)
+                x = torch.cat([cls_token, recalibrated.permute(1, 0, 2)], dim=0)
 
         x = x.permute(1, 0, 2)
         x = self.base_visual.ln_post(x[:, 0, :])
