@@ -1583,7 +1583,7 @@ def finetune(args, dataset):
         ### aug list: first element refers to no aug, each row in y is the same
         
         if params.aug:
-            idxs = [row[0].item() for row in y[0]]
+            idxs = [row[0].item() for row in y]
         else:
             idxs = [row[0].item() for row in y]
         batch_classnames = [label_names[idx] for idx in idxs]
