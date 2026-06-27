@@ -29,29 +29,9 @@ def parse_args(script):
     parser.add_argument('-lr', default=2e-4, type=float)
     parser.add_argument('-seed', default=1, type=int)
     parser.add_argument('-total_epoch', default=100, type=int)
+    parser.add_argument('-test_iter_num', default=400, type=int,
+                        help='number of test episodes (default 400 for 5-shot, 100 for 1-shot historically)')
 
-    ### CovCLIP suppression ###
-    parser.add_argument('-covclip_mean_net', default='', type=str, help='path to CovCLIP mean.pth')
-    parser.add_argument('-covclip_std_net', default='', type=str, help='path to CovCLIP std.pth')
-    parser.add_argument('-covclip_text_feats', default='', type=str, help='path to clip_b16 text features .pt file')
-    parser.add_argument('-suppress_alpha', default=0.1, type=float, help='weight of suppression loss')
-    parser.add_argument('-minor_ratio', default=0.2, type=float, help='fraction of minor (low-variance) dims to suppress')
-    parser.add_argument('-covclip_gate_min_logstd', default=0.15, type=float,
-                        help='enable suppress only when std(log lambda_text) >= this threshold')
-    parser.add_argument('-covclip_gate_use_ema', action='store_true',
-                        help='use EMA-smoothed text anisotropy for gating')
-    parser.add_argument('-covclip_diag_ema', default=0.9, type=float,
-                        help='EMA decay for diagnostic stats (used when -covclip_gate_use_ema is set)')
-    parser.add_argument('-covclip_mix_support', action='store_true',
-                        help='mix support-set variance into text variance when selecting minor dims')
-    parser.add_argument('-covclip_mix_gamma', default=0.5, type=float,
-                        help='support variance weight in mixed variance used for minor-dim selection')
-    parser.add_argument('-covclip_use_support_pca', action='store_true',
-                        help='use support-set PCA subspace instead of minor-mask suppression')
-    parser.add_argument('-covclip_support_pca_energy', default=0.9, type=float,
-                        help='support PCA energy ratio used to define the principal subspace')
-    parser.add_argument('-covclip_query_diag', action='store_true',
-                        help='report query shortcut-score stats for correct vs wrong predictions')
     parser.add_argument('-save_lora', default=False, type=bool)
     parser.add_argument('-filename', default="clip-lora", type=str)
     parser.add_argument('-lora_type', type=str, default='linear')
