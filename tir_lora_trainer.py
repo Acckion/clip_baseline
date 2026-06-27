@@ -202,6 +202,9 @@ def parse_args():
     p.add_argument('-split', default='novel', type=str)
     p.add_argument('-test_n_way', default=5, type=int)
     p.add_argument('-n_shot', default=5, type=int)
+    # CDFSL benchmark convention uses n_query=75 per class; baseline
+    # lora_trainer.py uses 15 which inflates CI. Paper does not specify.
+    p.add_argument('-n_query', default=75, type=int)
     p.add_argument('-aug', action='store_true')
 
     # LoRA (mirrors options_clip_lora, only the bits we use)
@@ -366,7 +369,7 @@ def finetune(args, dataset: str):
     label_names = build_label_names()[dataset]
     n_way = args.test_n_way
     n_support = args.n_shot
-    n_query = 15
+    n_query = args.n_query
     iter_num = args.test_iter_num
 
     image_size = 224
