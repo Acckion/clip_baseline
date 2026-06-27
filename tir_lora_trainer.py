@@ -58,11 +58,27 @@ class TokenImportanceRecalibration(nn.Module):
 
     def __init__(self, visual_dim: int, text_dim: int,
                  wp_weight: torch.Tensor,
+                 ln_weight: torch.Tensor = None,
+                 ln_bias: torch.Tensor = None,
                  alpha: float = 3.0, beta: float = 0.5):
         super().__init__()
         self.alpha = alpha
         self.beta = beta
-        self.layer_norm = nn.LayerNorm(visual_dim)
+        self.visual_dim = visual_dim
+        # Paper Eq.1: V' = LN(V) W_p. The LN here is CLIP's *visual.ln_post*,
+        # frozen — not a fresh nn.LayerNorm. Without this, LN scales are
+        # wrong (random init) and W_p's calibrated basis is mis-applied.
+        # ln_post is a LayerNorm(768); we re-implement F.layer_norm with the
+        # exact frozen affine params so behaviour is identical and stable.
+        if ln_weight is None or ln_bias is None:
+            # Fallback: stand-alone LN, only used for unit tests.
+            self._ln_weight = nn.Parameter(torch.ones(visual_dim), requires_grad=False)
+            self._ln_bias = nn.Parameter(torch.zeros(visual_dim), requires_grad=False)
+        else:
+            self._ln_weight = nn.Parameter(ln_weight.detach().clone(),
+                                           requires_grad=False)
+            self._ln_bias = nn.Parameter(ln_bias.detach().clone(),
+                                         requires_grad=False)
         # Eq.1: W_p is CLIP's visual->text projection, frozen.
         self.register_buffer('proj_weight', wp_weight.detach().clone())
 
@@ -70,8 +86,10 @@ class TokenImportanceRecalibration(nn.Module):
         B, M, D_v = visual_tokens.shape
         K, D_t = text_feats.shape
 
-        # Eq.1: V' = LN(V) W_p
-        v = self.layer_norm(visual_tokens)
+        # Eq.1: V' = LN(V) W_p  (using frozen visual.ln_post affine params)
+        v = F.layer_norm(visual_tokens,
+                         normalized_shape=(self.visual_dim,),
+                         weight=self._ln_weight, bias=self._ln_bias)
         v = torch.matmul(v, self.proj_weight)                   # [B, M, D_t]
 
         # Eq.2: cosine similarity
@@ -117,7 +135,9 @@ class TIRVisualEncoder(nn.Module):
                  alpha: float = 3.0,
                  beta: float = 0.5,
                  k_ratio: float = 0.3,
-                 wp_weight: torch.Tensor = None):
+                 wp_weight: torch.Tensor = None,
+                 ln_weight: torch.Tensor = None,
+                 ln_bias: torch.Tensor = None):
         super().__init__()
         self.base = base_visual
         self.tir_layers = set(int(x) for x in tir_layers)
@@ -125,7 +145,10 @@ class TIRVisualEncoder(nn.Module):
         visual_dim = base_visual.transformer.width
         if wp_weight is None:
             raise ValueError('TIR requires wp_weight = clip.visual.proj.weight')
-        self.tir = TokenImportanceRecalibration(visual_dim, text_dim, wp_weight, alpha, beta)
+        self.tir = TokenImportanceRecalibration(
+            visual_dim, text_dim, wp_weight,
+            ln_weight=ln_weight, ln_bias=ln_bias,
+            alpha=alpha, beta=beta)
 
     def forward(self, image: torch.Tensor, text_feats_norm: torch.Tensor):
         v = self.base
@@ -373,7 +396,7 @@ def finetune(args, dataset: str):
 
         # Build TIR encoder sharing CLIP's visual sub-modules (so LoRA is live).
         # CLIP's `visual.proj` is a Parameter (768->512). Pass its data as the
-        # frozen W_p of Eq.1.
+        # frozen W_p of Eq.1. The LN inside Eq.1 is `visual.ln_post` (frozen).
         tir_enc = TIRVisualEncoder(
             base_visual=clip_model.visual,
             text_dim=text_feats.shape[-1],
@@ -382,6 +405,8 @@ def finetune(args, dataset: str):
             beta=args.tir_beta,
             k_ratio=args.tir_k_ratio,
             wp_weight=clip_model.visual.proj.data,
+            ln_weight=clip_model.visual.ln_post.weight.data,
+            ln_bias=clip_model.visual.ln_post.bias.data,
         ).cuda()
 
         # Freeze non-LoRA params, keep LoRA trainable, and train TIR.
