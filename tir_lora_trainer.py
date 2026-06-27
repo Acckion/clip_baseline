@@ -196,6 +196,9 @@ def parse_args():
     p.add_argument('-seed', default=1, type=int)
     p.add_argument('-total_epoch', default=100, type=int)
     p.add_argument('-test_iter_num', default=400, type=int)
+    p.add_argument('-mini_batch_size', default=4, type=int,
+                   help='support-sample batch size per gradient step '
+                        '(CLIP-LoRA uses 4; >n_way*n_shot collapses to single-step)')
     p.add_argument('-ctx_init', default='a photo of a', type=str)
 
     # TIR (paper)
@@ -404,10 +407,11 @@ def finetune(args, dataset: str):
         x_b_i = x_var[:, n_support:].contiguous().view(n_way * n_query, *x.size()[2:])
 
         tir_enc.train()
+        bs = max(1, min(args.mini_batch_size, sup_size))
         for _ in range(args.total_epoch):
             order = np.random.permutation(sup_size)
-            for j in range(0, sup_size, 9999):  # single full-batch step
-                sel = torch.from_numpy(order[j: j + 9999]).cuda()
+            for j in range(0, sup_size, bs):
+                sel = torch.from_numpy(order[j: j + bs]).cuda()
                 z = x_a_i[sel]
                 yt = y_a_i[sel]
                 optim.zero_grad()
