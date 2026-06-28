@@ -82,7 +82,8 @@ class TokenImportanceRecalibration(nn.Module):
         # Eq.1: W_p is CLIP's visual->text projection, frozen.
         self.register_buffer('proj_weight', wp_weight.detach().clone())
 
-    def forward(self, visual_tokens, text_feats, k_ratio: float):
+    def forward(self, visual_tokens, text_feats, k_ratio: float,
+                temper_ratio: float = 1.0):
         B, M, D_v = visual_tokens.shape
         K, D_t = text_feats.shape
 
@@ -96,6 +97,13 @@ class TokenImportanceRecalibration(nn.Module):
         v_n = F.normalize(v, dim=-1)
         t_n = F.normalize(text_feats, dim=-1)
         sim = torch.matmul(v_n, t_n.transpose(0, 1))           # [B, M, K]
+        if temper_ratio != 1.0:
+            # Hypothesis from paper §4 "temper ratio = 0.5": scale cosine
+            # similarity before topk. Equivalent to sharpening (τ<1) or
+            # smoothing (τ>1) the distribution; only the relative ordering
+            # matters for topk, so this only affects how aggressively ties
+            # are broken.
+            sim = sim / temper_ratio
 
         # Eq.3: top-k per class
         k = max(1, int(round(M * k_ratio)))
@@ -137,11 +145,13 @@ class TIRVisualEncoder(nn.Module):
                  k_ratio: float = 0.3,
                  wp_weight: torch.Tensor = None,
                  ln_weight: torch.Tensor = None,
-                 ln_bias: torch.Tensor = None):
+                 ln_bias: torch.Tensor = None,
+                 temper_ratio: float = 1.0):
         super().__init__()
         self.base = base_visual
         self.tir_layers = set(int(x) for x in tir_layers)
         self.k_ratio = float(k_ratio)
+        self.temper_ratio = float(temper_ratio)
         visual_dim = base_visual.transformer.width
         if wp_weight is None:
             raise ValueError('TIR requires wp_weight = clip.visual.proj.weight')
@@ -180,7 +190,8 @@ class TIRVisualEncoder(nn.Module):
                     x_nld = x.permute(1, 0, 2).contiguous()
                     cls_tok = x_nld[:, :1, :]
                     patch_tok = x_nld[:, 1:, :]
-                    patch_tok, _ = self.tir(patch_tok, text_feats_norm, self.k_ratio)
+                    patch_tok, _ = self.tir(patch_tok, text_feats_norm,
+                                            self.k_ratio, self.temper_ratio)
                     x_nld = torch.cat([cls_tok, patch_tok], dim=1)
                     x = x_nld.permute(1, 0, 2)
 
@@ -231,6 +242,12 @@ def parse_args():
     p.add_argument('-tir_alpha', default=3.0, type=float)
     p.add_argument('-tir_beta', default=0.5, type=float)
     p.add_argument('-tir_k_ratio', default=0.3, type=float)
+    # paper §4 line 12 mentions "temper ratio = 0.5" without defining it in §3.
+    # Most plausible interpretation: similarity-temperature scaling before
+    # topk. Default 1.0 (no scaling) keeps Eq.2 verbatim; pass 0.5 to match
+    # paper's stated value.
+    p.add_argument('-temper_ratio', default=1.0, type=float,
+                   help='scale cos similarity before topk (1.0 = none, paper §4 says 0.5)')
     p.add_argument('-tir_layers', default='8,10', type=str,
                    help='comma-separated block indices to insert TIR AFTER')
     return p.parse_args()
@@ -410,6 +427,7 @@ def finetune(args, dataset: str):
             wp_weight=clip_model.visual.proj.data,
             ln_weight=clip_model.visual.ln_post.weight.data,
             ln_bias=clip_model.visual.ln_post.bias.data,
+            temper_ratio=args.temper_ratio,
         ).cuda()
 
         # Freeze non-LoRA params, keep LoRA trainable, and train TIR.
