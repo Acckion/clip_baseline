@@ -227,6 +227,15 @@ def parse_args():
     p.add_argument('-r', default=16, type=int)
     p.add_argument('-alpha', default=8, type=int)
     p.add_argument('-dropout_rate', default=0.25, type=float)
+    p.add_argument('-weight_decay', default=0.0, type=float,
+                   help='AdamW weight_decay (CLIP-LoRA original uses 1e-2)')
+    p.add_argument('-cosine_lr', action='store_true',
+                   help='use CosineAnnealingLR (CLIP-LoRA original)')
+    p.add_argument('-use_amp', action='store_true',
+                   help='use torch.cuda.amp.GradScaler (CLIP-LoRA original)')
+    p.add_argument('-transform_kind', default='default',
+                   choices=['default', 'clip_lora'],
+                   help='aug pipeline: default=baseline (with ImageJitter) or clip_lora (RRC+HFlip only)')
 
     # Optim
     p.add_argument('-lr', default=2e-4, type=float)
@@ -393,7 +402,8 @@ def finetune(args, dataset: str):
     loadfile = os.path.join(args.data_path, dataset, args.split + '.json')
     datamgr = SetDataManager(image_size, n_way, n_support, n_query,
                              n_eposide=iter_num)
-    loader = datamgr.get_data_loader(loadfile, aug=args.aug)
+    loader = datamgr.get_data_loader(loadfile, aug=args.aug,
+                                      transform_kind=args.transform_kind)
 
     acc_all = []
     total_num = 0
@@ -442,7 +452,8 @@ def finetune(args, dataset: str):
             p.requires_grad = True
 
         params = list(get_lora_parameters(clip_model)) + list(tir_enc.tir.parameters())
-        optim = torch.optim.AdamW(params, lr=args.lr)
+        optim = torch.optim.AdamW(params, lr=args.lr, betas=(0.9, 0.999),
+                                    weight_decay=args.weight_decay)
 
         n_query = x.size(1) - n_support
         x = x.cuda()
@@ -454,6 +465,15 @@ def finetune(args, dataset: str):
 
         tir_enc.train()
         bs = max(1, min(args.mini_batch_size, sup_size))
+        # CosineAnnealingLR (CLIP-LoRA original protocol)
+        if args.cosine_lr:
+            steps_per_episode = args.total_epoch * ((sup_size + bs - 1) // bs)
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optim, T_max=steps_per_episode, eta_min=1e-6)
+        else:
+            scheduler = None
+        scaler = torch.cuda.amp.GradScaler() if args.use_amp else None
+
         for _ in range(args.total_epoch):
             order = np.random.permutation(sup_size)
             for j in range(0, sup_size, bs):
@@ -466,8 +486,15 @@ def finetune(args, dataset: str):
                 img = img / img.norm(dim=-1, keepdim=True)
                 logits = clip_model.logit_scale.exp() * img @ text_feats.t()
                 loss = F.cross_entropy(logits, yt)
-                loss.backward()
-                optim.step()
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                    scaler.step(optim)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    optim.step()
+                if scheduler is not None:
+                    scheduler.step()
 
         logits = evaluate(args, clip_model, tir_enc, text_feats, x_b_i)
         y_q = np.repeat(range(n_way), n_query)

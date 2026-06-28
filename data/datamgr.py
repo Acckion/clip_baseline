@@ -44,6 +44,20 @@ class TransformLoader:
         transform = transforms.Compose(transform_funcs)
         return transform
 
+    def get_clip_lora_transform(self, aug=False):
+        """Matches CLIP-LoRA original (Zanella2024low) augmentation:
+        RandomResizedCrop(0.08, 1) + RandomHorizontalFlip(0.5). No ImageJitter.
+
+        ImageJitter's Color=0.4 is harmful for medical-imaging domains
+        (ISIC, ChestX) where color is diagnostic.
+        """
+        if aug:
+            transform_list = ['RandomResizedCrop', 'RandomHorizontalFlip',
+                              'ToTensor', 'Normalize']
+        else:
+            transform_list = ['Resize', 'CenterCrop', 'ToTensor', 'Normalize']
+        return transforms.Compose([self.parse_transform(x) for x in transform_list])
+
 class DataManager:
     @abstractmethod
     def get_data_loader(self, data_file, aug):
@@ -76,8 +90,11 @@ class SetDataManager(DataManager):
 
         self.trans_loader = TransformLoader(image_size)
 
-    def get_data_loader(self, data_file, aug): #parameters that would change on train/val set
-        transform = self.trans_loader.get_composed_transform(aug)
+    def get_data_loader(self, data_file, aug, transform_kind='default'): #parameters that would change on train/val set
+        if transform_kind == 'clip_lora':
+            transform = self.trans_loader.get_clip_lora_transform(aug=aug)
+        else:
+            transform = self.trans_loader.get_composed_transform(aug)
         if isinstance(data_file, list):
             dataset = MultiSetDataset( data_file , self.batch_size, transform )
             sampler = MultiEpisodicBatchSampler(dataset.lens(), self.n_way, self.n_eposide )

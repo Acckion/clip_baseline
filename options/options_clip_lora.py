@@ -24,13 +24,26 @@ def parse_args(script):
     parser.add_argument('-params', metavar='N', type=str, nargs='+', default=['q', 'k', 'v'], help='list of attention matrices where putting a LoRA')
     parser.add_argument('-r', default=16, type=int, help='the rank of the low-rank matrices')
     parser.add_argument('-alpha', default=8, type=int, help='scaling (see LoRA paper)')
-    parser.add_argument('-dropout_rate', default=0.25, type=float, help='dropout rate applied before the LoRA module') 
-    
+    parser.add_argument('-dropout_rate', default=0.25, type=float, help='dropout rate applied before the LoRA module')
+    # CLIP-LoRA original (Zanella2024) uses r=2 alpha=1. Default keeps
+    # clean-baseline original; pass -r 2 -alpha 1 to match CLIP-LoRA protocol.
+    parser.add_argument('-weight_decay', default=0.0, type=float,
+                        help='AdamW weight_decay (CLIP-LoRA original uses 1e-2)')
+    parser.add_argument('-mini_batch_size', default=4, type=int,
+                        help='support mini-batch size (CLIP-LoRA original uses 32)')
+    parser.add_argument('-cosine_lr', action='store_true',
+                        help='use CosineAnnealingLR to 1e-6 over total iters (CLIP-LoRA original)')
+
     parser.add_argument('-lr', default=2e-4, type=float)
     parser.add_argument('-seed', default=1, type=int)
     parser.add_argument('-total_epoch', default=100, type=int)
     parser.add_argument('-test_iter_num', default=400, type=int,
                         help='number of test episodes (default 400 for 5-shot, 100 for 1-shot historically)')
+    parser.add_argument('-transform_kind', default='default',
+                        choices=['default', 'clip_lora'],
+                        help='aug pipeline: default=baseline (with ImageJitter) or clip_lora (RRC+HFlip only, matches CLIP-LoRA paper)')
+    parser.add_argument('-use_amp', action='store_true',
+                        help='use torch.cuda.amp.GradScaler (CLIP-LoRA original protocol)')
 
     parser.add_argument('-save_lora', default=False, type=bool)
     parser.add_argument('-filename', default="clip-lora", type=str)

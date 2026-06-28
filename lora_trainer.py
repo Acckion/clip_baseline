@@ -120,7 +120,8 @@ def finetune(args, dataset):
     split = args.split
     loadfile = os.path.join(args.data_path, dataset, split + '.json')
     datamgr = SetDataManager(image_size, n_way, n_support, n_query, n_eposide = iter_num)
-    data_loader = datamgr.get_data_loader(loadfile, aug = args.aug)
+    data_loader = datamgr.get_data_loader(loadfile, aug = args.aug,
+                                           transform_kind=args.transform_kind)
 
     if dataset == "CropDiseases":
         label_names=["Apple___Apple_scab",
@@ -204,28 +205,33 @@ def finetune(args, dataset):
         mark_only_lora_as_trainable(model) # 仅lora参数可训练
         
         total_epoch = args.total_epoch
-        batch_size = 9999 # use all support samples in each step
+        # Mini-batch SGD over support set (CLIP-LoRA original uses batch_size=32).
+        batch_size = max(1, min(args.mini_batch_size, n_way * n_support))
 
         params = get_lora_parameters(model)
-        optimizer = torch.optim.AdamW(#[
-                                    #   {'params':visual_params, 'lr':2e-4},
-                                    #    {'params':text_params, 'lr':0.2}
-                                    #],
-                                    params,
-                                    #weight_decay=1e-2, 
-                                    #betas=(0.9, 0.999), 
-                                    lr=args.lr)
+        optimizer = torch.optim.AdamW(params, lr=args.lr,
+                                     betas=(0.9, 0.999),
+                                     weight_decay=args.weight_decay)
+        # CosineAnnealingLR over total iters (CLIP-LoRA original).
+        # Per episode: total_epoch * ceil(support_size / batch_size) steps.
+        if args.cosine_lr:
+            steps_per_episode = total_epoch * ((n_way * n_support + batch_size - 1) // batch_size)
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=steps_per_episode, eta_min=1e-6)
+        else:
+            scheduler = None
+        scaler = torch.cuda.amp.GradScaler() if args.use_amp else None
         model = model.cuda()
-        
+
         ##### few shot data #####
         n_query = x.size(1) - n_support
         x = x.cuda()
         x_var = Variable(x)
 
-        support_size = n_way * n_support 
-       
+        support_size = n_way * n_support
+
         # [0,0,0,0,0,1,1,1,1,1,2,2,2,2,2,3,3,3,3,3,4,4,4,4,4]
-        y_a_i = Variable(torch.from_numpy(np.repeat(range(n_way), n_support))).cuda() 
+        y_a_i = Variable(torch.from_numpy(np.repeat(range(n_way), n_support))).cuda()
         x_b_i = x_var[:, n_support:,:,:,:].contiguous().view(n_way* n_query, *x.size()[2:])
         x_a_i = x_var[:,:n_support,:,:,:].contiguous().view(n_way* n_support, *x.size()[2:]) # (25, 3, 224, 224)
 
@@ -244,8 +250,15 @@ def finetune(args, dataset):
                 loss = F.cross_entropy(logits, y_batch)
 
                 epoch_loss.append(loss.cpu().detach().numpy())
-                loss.backward()
-                optimizer.step()
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    optimizer.step()
+                if scheduler is not None:
+                    scheduler.step()
 
         if args.save_lora:
             save_lora(args, list_lora_layers)
