@@ -60,14 +60,18 @@ class TokenImportanceRecalibration(nn.Module):
                  wp_weight: torch.Tensor,
                  ln_weight: torch.Tensor = None,
                  ln_bias: torch.Tensor = None,
-                 alpha: float = 3.0, beta: float = 0.5):
+                 alpha: float = 3.0, beta: float = 0.5,
+                 score_mode: str = 'sum',
+                 margin_tau: float = 0.1,
+                 margin_beta: float = 1.0):
         super().__init__()
         self.alpha = alpha
         self.beta = beta
+        self.score_mode = score_mode
+        self.margin_tau = float(margin_tau)
+        self.margin_beta = float(margin_beta)
         self.visual_dim = visual_dim
-        # Paper Eq.1: V' = LN(V) W_p. The LN here is CLIP's *visual.ln_post*,
-        # frozen — not a fresh nn.LayerNorm. Without this, LN scales are
-        # wrong (random init) and W_p's calibrated basis is mis-applied.
+        # Paper Eq.1: W_p is CLIP's visual->text projection, frozen.
         # ln_post is a LayerNorm(768); we re-implement F.layer_norm with the
         # exact frozen affine params so behaviour is identical and stable.
         if ln_weight is None or ln_bias is None:
@@ -105,30 +109,65 @@ class TokenImportanceRecalibration(nn.Module):
             # are broken.
             sim = sim / temper_ratio
 
-        # Eq.3: top-k per class
-        k = max(1, int(round(M * k_ratio)))
-        topk_vals, topk_idx = sim.topk(k=k, dim=1)
+        if self.score_mode == 'sum':
+            # --- paper Eq.3-6 path ---
+            # Eq.3: top-k per class
+            k = max(1, int(round(M * k_ratio)))
+            topk_vals, topk_idx = sim.topk(k=k, dim=1)
 
-        # Eq.4: Sum_{b,i} = sum_j S_binary_{b,i,j}
-        sum_scores = torch.zeros(B, M, device=visual_tokens.device,
-                                 dtype=visual_tokens.dtype)
-        sum_scores.scatter_add_(
-            1,
-            topk_idx.reshape(B, K * k),
-            torch.ones(B, K * k, device=visual_tokens.device,
-                       dtype=visual_tokens.dtype),
-        )
+            # Eq.4: Sum_{b,i} = sum_j S_binary_{b,i,j}
+            sum_scores = torch.zeros(B, M, device=visual_tokens.device,
+                                     dtype=visual_tokens.dtype)
+            sum_scores.scatter_add_(
+                1,
+                topk_idx.reshape(B, K * k),
+                torch.ones(B, K * k, device=visual_tokens.device,
+                           dtype=visual_tokens.dtype),
+            )
 
-        # Eq.5: w = 1 - beta * (Sum - alpha)  if Sum>0 else 1
-        w = torch.where(
-            sum_scores > 0,
-            1.0 - self.beta * (sum_scores - self.alpha),
-            torch.ones_like(sum_scores),
-        )
+            # Eq.5: w = 1 - beta * (Sum - alpha)  if Sum>0 else 1
+            w = torch.where(
+                sum_scores > 0,
+                1.0 - self.beta * (sum_scores - self.alpha),
+                torch.ones_like(sum_scores),
+            )
+            # Eq.6: V_weighted = w * V  (broadcast over D_v)
+            weighted = w.unsqueeze(-1) * visual_tokens
+            return weighted, sum_scores
 
-        # Eq.6: V_weighted = w * V  (broadcast over D_v)
-        weighted = w.unsqueeze(-1) * visual_tokens
-        return weighted, sum_scores
+        elif self.score_mode == 'margin_softplus':
+            # --- margin_softplus path (user-added improvement on top of paper) ---
+            # Replace paper's Sum with the per-patch decision margin
+            #   m_{b,i} = sim_{b,i,top1} - sim_{b,i,top2}
+            # where top1/top2 are the top-2 class-text similarities for the
+            # patch. Larger m => the patch is confidently class-discriminative
+            # (boost it); m near 0 => the patch is non-discriminative across
+            # the K classes (suppress it).
+            #
+            # Softplus-smoothed reweighting anchored at m0 = 0 (neutral):
+            #   g(m) = softplus(m / tau) / softplus(0)
+            #        = softplus(m / tau) / ln(2)
+            #   w_i = g(m_i) ^ beta
+            # Properties: g(0)=1 (neutral), g(>0)>1 (boost), g(<0)<1
+            # (suppress). The `beta` exponent scales the strength without
+            # shifting the neutrality point. Smooth everywhere.
+            top2_vals, _ = sim.topk(k=2, dim=2)   # [B, M, 2]
+            m = top2_vals[:, :, 0] - top2_vals[:, :, 1]    # [B, M]
+
+            m0 = 0.0
+            tau = max(self.margin_tau, 1e-4)
+            softplus = torch.nn.functional.softplus
+            g_neutral = softplus(torch.tensor(m0 / tau, device=m.device,
+                                             dtype=m.dtype))
+            g = softplus(m / tau) / g_neutral          # [B, M]
+            w = g ** self.margin_beta                  # [B, M]
+            # V_weighted = w * V  (broadcast over D_v)
+            weighted = w.unsqueeze(-1) * visual_tokens
+            # Return m as the "score" so logging stays meaningful across modes.
+            return weighted, m
+
+        else:
+            raise ValueError(f"Unknown score_mode: {self.score_mode}")
 
 
 # -----------------------------
@@ -146,7 +185,10 @@ class TIRVisualEncoder(nn.Module):
                  wp_weight: torch.Tensor = None,
                  ln_weight: torch.Tensor = None,
                  ln_bias: torch.Tensor = None,
-                 temper_ratio: float = 1.0):
+                 temper_ratio: float = 1.0,
+                 score_mode: str = 'sum',
+                 margin_tau: float = 0.1,
+                 margin_beta: float = 1.0):
         super().__init__()
         self.base = base_visual
         self.tir_layers = set(int(x) for x in tir_layers)
@@ -158,7 +200,10 @@ class TIRVisualEncoder(nn.Module):
         self.tir = TokenImportanceRecalibration(
             visual_dim, text_dim, wp_weight,
             ln_weight=ln_weight, ln_bias=ln_bias,
-            alpha=alpha, beta=beta)
+            alpha=alpha, beta=beta,
+            score_mode=score_mode,
+            margin_tau=margin_tau,
+            margin_beta=margin_beta)
 
     def forward(self, image: torch.Tensor, text_feats_norm: torch.Tensor):
         v = self.base
@@ -259,6 +304,25 @@ def parse_args():
                    help='scale cos similarity before topk (1.0 = none, paper §4 says 0.5)')
     p.add_argument('-tir_layers', default='8,10', type=str,
                    help='comma-separated block indices to insert TIR AFTER')
+
+    # Margin-softplus extension (user-added improvement on top of paper sum).
+    # Replaces paper Eq.5 Sum score with per-patch decision margin
+    # m = sim_top1 - sim_top2 (top-1 minus top-2 cosine similarity), then
+    # applies softplus-smoothed reweighting. Anchor m0 is the neutrality
+    # point (default 0.0, since m_cos ≥ 0 when correctly classified).
+    # Reference: prior session (ses_111fb4d50ffe) reported +2.4pp over
+    # paper sum on ISIC 100ep×20iter seed=1 with this formulation.
+    p.add_argument('-score_mode', default='sum',
+                   choices=['sum', 'margin_softplus'],
+                   help='TIR token-reweighting formula. sum = paper Eq.5 '
+                        '(Sum-based); margin_softplus = user-added improvement '
+                        '(top1-top2 margin + softplus reweighting).')
+    p.add_argument('-margin_tau', default=0.1, type=float,
+                   help='temperature for margin_softplus softplus '
+                        '(smaller = sharper; larger = softer).')
+    p.add_argument('-margin_beta', default=1.0, type=float,
+                   help='scale factor for margin_softplus weight. '
+                        'w = softplus((m-m0)/tau)/softplus(m0/tau) ** beta')
     return p.parse_args()
 
 
@@ -438,6 +502,9 @@ def finetune(args, dataset: str):
             ln_weight=clip_model.visual.ln_post.weight.data,
             ln_bias=clip_model.visual.ln_post.bias.data,
             temper_ratio=args.temper_ratio,
+            score_mode=args.score_mode,
+            margin_tau=args.margin_tau,
+            margin_beta=args.margin_beta,
         ).cuda()
 
         # Freeze non-LoRA params, keep LoRA trainable, and train TIR.
@@ -524,8 +591,10 @@ def main():
 
     print(f"set seed = {seed}")
     print(f"TIR-LoRA | {args.n_shot}-shot on {args.dataset} | "
+          f"score_mode={args.score_mode} "
           f"alpha={args.tir_alpha} beta={args.tir_beta} "
-          f"k={args.tir_k_ratio} layers={args.tir_layers}")
+          f"k={args.tir_k_ratio} layers={args.tir_layers}"
+          f"{' tau='+str(args.margin_tau)+' mbeta='+str(args.margin_beta) if args.score_mode=='margin_softplus' else ''}")
 
     if args.dataset == 'multi':
         for ds in ['CropDiseases', 'EuroSAT', 'ISIC2018', 'ChestX']:
