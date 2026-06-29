@@ -62,14 +62,16 @@ class TokenImportanceRecalibration(nn.Module):
                  ln_bias: torch.Tensor = None,
                  alpha: float = 3.0, beta: float = 0.5,
                  score_mode: str = 'sum',
-                 margin_tau: float = 0.1,
-                 margin_beta: float = 1.0):
+                 margin_temperature: float = 1.0,
+                 margin_topk_neg_k: int = 1,
+                 weight_map: str = 'linear'):
         super().__init__()
         self.alpha = alpha
         self.beta = beta
         self.score_mode = score_mode
-        self.margin_tau = float(margin_tau)
-        self.margin_beta = float(margin_beta)
+        self.margin_temperature = float(margin_temperature)
+        self.margin_topk_neg_k = int(margin_topk_neg_k)
+        self.weight_map = weight_map
         self.visual_dim = visual_dim
         # Paper Eq.1: W_p is CLIP's visual->text projection, frozen.
         # ln_post is a LayerNorm(768); we re-implement F.layer_norm with the
@@ -135,36 +137,58 @@ class TokenImportanceRecalibration(nn.Module):
             weighted = w.unsqueeze(-1) * visual_tokens
             return weighted, sum_scores
 
-        elif self.score_mode == 'margin_softplus':
-            # --- margin_softplus path (user-added improvement on top of paper) ---
-            # Replace paper's Sum with the per-patch decision margin
-            #   m_{b,i} = sim_{b,i,top1} - sim_{b,i,top2}
-            # where top1/top2 are the top-2 class-text similarities for the
-            # patch. Larger m => the patch is confidently class-discriminative
-            # (boost it); m near 0 => the patch is non-discriminative across
-            # the K classes (suppress it).
+        elif self.score_mode == 'margin':
+            # --- margin + weight_map path (user-added improvement on top of paper) ---
+            # Replaces paper's Sum with the per-patch decision margin
+            #   m_{b,i} = max_sim - mean(top-k_neg neg sims)
+            # then applies a chosen weight_map to derive w ∈ R+ per patch.
             #
-            # Softplus-smoothed reweighting anchored at m0 = 0 (neutral):
-            #   g(m) = softplus(m / tau) / softplus(0)
-            #        = softplus(m / tau) / ln(2)
-            #   w_i = g(m_i) ^ beta
-            # Properties: g(0)=1 (neutral), g(>0)>1 (boost), g(<0)<1
-            # (suppress). The `beta` exponent scales the strength without
-            # shifting the neutrality point. Smooth everywhere.
-            top2_vals, _ = sim.topk(k=2, dim=2)   # [B, M, 2]
-            m = top2_vals[:, :, 0] - top2_vals[:, :, 1]    # [B, M]
+            # weight_map options (mirror the project's prior-art margin trainer):
+            #   - 'linear':     w = 1 + beta * (1 - 2 * sigmoid((m - alpha) / T))
+            #   - 'softplus':   w = 1 + beta * (softplus(alpha) - softplus(m)) / softplus(alpha)
+            #   - 'relu_norm':  w = 1 + beta * relu(alpha - m) / max(relu(alpha - m))
+            #   - 'exp_norm':   w = 1 + beta * exp(-(m - alpha) / T) / mean(...)
+            # - default (no map name): original sum-style inhibit+enhance linear formula.
+            # Anchor is `alpha` (default 3.0). For typical cosine margins in
+            # [0, 1], m < alpha so softplus(m) < softplus(alpha) -> w > 1,
+            # i.e. low-margin patches are boosted and high-margin patches are
+            # lightly suppressed. This is the inverse of the paper's sum-mode
+            # intent and matches the prior-art margin trainer convention.
+            sorted_sim, _ = sim.sort(dim=2, descending=True)
+            max_sim = sorted_sim[:, :, 0]
+            if self.margin_topk_neg_k > 1:
+                neg_sim = sorted_sim[:, :, 1:self.margin_topk_neg_k + 1].mean(dim=2)
+            else:
+                neg_sim = sorted_sim[:, :, 1]
+            raw_margin = max_sim - neg_sim
+            T = max(self.margin_temperature, 1e-4)
+            m = (raw_margin / T).float()
 
-            m0 = 0.0
-            tau = max(self.margin_tau, 1e-4)
-            softplus = torch.nn.functional.softplus
-            g_neutral = softplus(torch.tensor(m0 / tau, device=m.device,
-                                             dtype=m.dtype))
-            g = softplus(m / tau) / g_neutral          # [B, M]
-            w = g ** self.margin_beta                  # [B, M]
-            # V_weighted = w * V  (broadcast over D_v)
+            if self.weight_map == 'sigmoid':
+                w = 1.0 + self.beta * (1.0 - 2.0 * torch.sigmoid((m - self.alpha) / T))
+            elif self.weight_map == 'softplus':
+                sp_a = F.softplus(torch.tensor(self.alpha, dtype=torch.float32,
+                                               device=m.device))
+                raw = sp_a - F.softplus(m)
+                w = 1.0 + self.beta * raw / (sp_a + 1e-8)
+            elif self.weight_map == 'relu_norm':
+                raw = F.relu(self.alpha - m)
+                w = 1.0 + self.beta * raw / (raw.max() + 1e-8)
+            elif self.weight_map == 'exp_norm':
+                raw = torch.exp(-(m - self.alpha) / T)
+                w = 1.0 + self.beta * raw / (raw.mean() + 1e-8)
+            else:
+                # Default to the sum-mode-style inhibit+enhance linear formula.
+                # For margin m this behaves like: m<alpha => boost (>1), m>alpha => suppress.
+                weights = torch.ones(B, M, dtype=m.dtype, device=visual_tokens.device)
+                mask = m > 0
+                weights[mask] = 1.0 - self.beta * (m[mask] - self.alpha)
+                w = weights
+
+            w = w.to(sim.dtype)
             weighted = w.unsqueeze(-1) * visual_tokens
-            # Return m as the "score" so logging stays meaningful across modes.
-            return weighted, m
+            # Return the raw (un-scaled) margin as the diagnostic score.
+            return weighted, raw_margin
 
         else:
             raise ValueError(f"Unknown score_mode: {self.score_mode}")
@@ -187,8 +211,9 @@ class TIRVisualEncoder(nn.Module):
                  ln_bias: torch.Tensor = None,
                  temper_ratio: float = 1.0,
                  score_mode: str = 'sum',
-                 margin_tau: float = 0.1,
-                 margin_beta: float = 1.0):
+                 margin_temperature: float = 1.0,
+                 margin_topk_neg_k: int = 1,
+                 weight_map: str = 'linear'):
         super().__init__()
         self.base = base_visual
         self.tir_layers = set(int(x) for x in tir_layers)
@@ -202,8 +227,9 @@ class TIRVisualEncoder(nn.Module):
             ln_weight=ln_weight, ln_bias=ln_bias,
             alpha=alpha, beta=beta,
             score_mode=score_mode,
-            margin_tau=margin_tau,
-            margin_beta=margin_beta)
+            margin_temperature=margin_temperature,
+            margin_topk_neg_k=margin_topk_neg_k,
+            weight_map=weight_map)
 
     def forward(self, image: torch.Tensor, text_feats_norm: torch.Tensor):
         v = self.base
@@ -305,24 +331,34 @@ def parse_args():
     p.add_argument('-tir_layers', default='8,10', type=str,
                    help='comma-separated block indices to insert TIR AFTER')
 
-    # Margin-softplus extension (user-added improvement on top of paper sum).
+    # Margin + weight_map extension (user-added improvement on top of paper sum).
     # Replaces paper Eq.5 Sum score with per-patch decision margin
-    # m = sim_top1 - sim_top2 (top-1 minus top-2 cosine similarity), then
-    # applies softplus-smoothed reweighting. Anchor m0 is the neutrality
-    # point (default 0.0, since m_cos ≥ 0 when correctly classified).
-    # Reference: prior session (ses_111fb4d50ffe) reported +2.4pp over
-    # paper sum on ISIC 100ep×20iter seed=1 with this formulation.
+    #   m = sim_top1 - mean(topk_neg_k neg sims)
+    # then derives w via a chosen weight_map. The anchor is `alpha` (default 3).
+    # For typical cosine margins in [0, 1], m < alpha so the softplus map
+    # yields w > 1 for low-margin patches (boost) and w < 1 for high-margin
+    # ones (suppress) — inverse of paper sum-mode intent; matches the
+    # prior-art margin trainer convention.
+    # Reference numbers (from prior session log _master_20260602_104201.log,
+    # ISIC 20 iter seed=1): sum=50.67, margin_linear=51.00, margin_softplus=52.40.
     p.add_argument('-score_mode', default='sum',
-                   choices=['sum', 'margin_softplus'],
-                   help='TIR token-reweighting formula. sum = paper Eq.5 '
-                        '(Sum-based); margin_softplus = user-added improvement '
-                        '(top1-top2 margin + softplus reweighting).')
-    p.add_argument('-margin_tau', default=0.1, type=float,
-                   help='temperature for margin_softplus softplus '
-                        '(smaller = sharper; larger = softer).')
-    p.add_argument('-margin_beta', default=1.0, type=float,
-                   help='scale factor for margin_softplus weight. '
-                        'w = softplus((m-m0)/tau)/softplus(m0/tau) ** beta')
+                   choices=['sum', 'margin'],
+                   help='TIR token-reweighting formula. '
+                        'sum = paper Eq.5 (Sum-based); '
+                        'margin = user-added improvement using '
+                        'top1-topk_neg margin + weight_map.')
+    p.add_argument('-weight_map', default='linear',
+                   choices=['linear', 'sigmoid', 'softplus', 'relu_norm', 'exp_norm'],
+                   help='weight map applied to the margin score. '
+                        'Only used when score_mode=margin. softplus is the '
+                        'best-known winner (52.40% vs 51.00% linear vs '
+                        '50.67% paper sum at 20 iter ISIC).')
+    p.add_argument('-margin_temperature', default=1.0, type=float,
+                   help='temperature divisor for margin: m = raw_margin / T '
+                        'before the weight_map. T < 1 sharpens the map.')
+    p.add_argument('-margin_topk_neg_k', default=1, type=int,
+                   help='number of top-K nearest non-top1 classes whose sims '
+                        'are averaged to form neg_sim (1 = top2 only).')
     return p.parse_args()
 
 
@@ -503,8 +539,9 @@ def finetune(args, dataset: str):
             ln_bias=clip_model.visual.ln_post.bias.data,
             temper_ratio=args.temper_ratio,
             score_mode=args.score_mode,
-            margin_tau=args.margin_tau,
-            margin_beta=args.margin_beta,
+            margin_temperature=args.margin_temperature,
+            margin_topk_neg_k=args.margin_topk_neg_k,
+            weight_map=args.weight_map,
         ).cuda()
 
         # Freeze non-LoRA params, keep LoRA trainable, and train TIR.
@@ -594,7 +631,7 @@ def main():
           f"score_mode={args.score_mode} "
           f"alpha={args.tir_alpha} beta={args.tir_beta} "
           f"k={args.tir_k_ratio} layers={args.tir_layers}"
-          f"{' tau='+str(args.margin_tau)+' mbeta='+str(args.margin_beta) if args.score_mode=='margin_softplus' else ''}")
+          f"{' weight_map='+args.weight_map+' T='+str(args.margin_temperature)+' negK='+str(args.margin_topk_neg_k) if args.score_mode=='margin' else ''}")
 
     if args.dataset == 'multi':
         for ds in ['CropDiseases', 'EuroSAT', 'ISIC2018', 'ChestX']:
