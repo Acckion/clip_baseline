@@ -334,7 +334,9 @@ class CustomCLIP(nn.Module):
 
         image_features = image_features / image_features.norm(dim=-1, keepdim=True)
         text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-        logit_scale = self.logit_scale.exp()
+        # Mirror coop_lora_trainer.py: hardcoded 4/2 (CLIP learned ~100 makes fp16
+        # training unstable in the magicked-text-encoder path).
+        logit_scale = 4.0
         logits = logit_scale * image_features @ text_features.t()
         return logits
 
