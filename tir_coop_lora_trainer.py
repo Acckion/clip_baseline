@@ -37,6 +37,7 @@ import torch.nn.functional as F
 from torch.autograd import Variable
 
 from data.datamgr import SetDataManager
+from loralib.layers import PlainMultiheadAttentionLoRA
 from loralib.utils import (
     INDEX_POSITIONS_VISION,
     apply_lora,
@@ -278,7 +279,18 @@ class TIRVisualEncoder(nn.Module):
 
             for i, block in enumerate(v.transformer.resblocks):
                 dummy.aux_container['visual_block_id'] = i
-                x = block(x, True, dummy)
+                # Vanilla visual forward — bypasses magicked `block(x, True, dummy)`
+                # so unwrapped blocks (e.g. when position != 'all') don't break on
+                # the `params=` kwarg that the magicked path forwards to attention.
+                x_n = block.ln_1(x)
+                if isinstance(block.attn, PlainMultiheadAttentionLoRA):
+                    attn_out, _ = block.attn(x_n, x_n, x_n, need_weights=False,
+                                            attn_mask=None, params=dummy)
+                else:
+                    attn_out, _ = block.attn(x_n, x_n, x_n, need_weights=False,
+                                            attn_mask=None)
+                x = x + attn_out
+                x = x + block.mlp(block.ln_2(x))
 
                 if i in self.tir_layers and text_feats_norm is not None:
                     x_nld = x.permute(1, 0, 2).contiguous()
